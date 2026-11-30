@@ -1,5 +1,7 @@
 # Linux SFS2 adapter
 
+> **Historical adapter evidence.** InfiltratorOS uses the canonical Common V2 `SFS2.so`, not the separate VFS adapter described here. See the [current provider](../../../../README.md).
+
 This directory contains the native Linux VFS adapter for the independent SFS2
 (`SFS\\2`, structure version 4) implementation.
 
