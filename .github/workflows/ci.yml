@@ -2,14 +2,14 @@ name: SFS2 independent shared-library qualification
 on:
   push:
     branches: [main]
-    paths: ['CMakeLists.txt','module/**','include/**','native/**','tests/**','.github/workflows/ci.yml']
+    paths: ['CMakeLists.txt', 'module/**', 'include/**', 'native/**', 'tests/**', '.github/workflows/ci.yml']
   pull_request:
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
   verify:
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, linux-native]
     steps:
       - uses: actions/checkout@v4
       - name: Compile canonical SFS2.so with strict warnings
@@ -39,3 +39,4 @@ jobs:
           test -f "$stage/System/Filesystems/SFS2.so"
           test -f "$stage/System/Resources/Documentation/Filesystem-SFS2.pdf"
           test "$(head -c 5 "$stage/System/Resources/Documentation/Filesystem-SFS2.pdf")" = '%PDF-'
+    if: ${{ ((github.event_name != 'pull_request' && github.event_name != 'pull_request_target') || github.event.pull_request.head.repo.full_name == github.repository) }}
