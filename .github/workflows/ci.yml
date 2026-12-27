@@ -34,7 +34,10 @@ jobs:
           set -euo pipefail
           stage="$(mktemp -d)"
           trap 'rm -rf "$stage"' EXIT
-          DESTDIR="$stage" cmake --install build
+          cmake -S . -B release -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF
+          cmake --build release --parallel 2
+          DESTDIR="$stage" cmake --install release
+          bash tests/check-single-driver.sh "$stage/System/Filesystems/SFS2.so"
           test "$(find "$stage" -type f | wc -l)" -eq 2
           test -f "$stage/System/Filesystems/SFS2.so"
           test -f "$stage/System/Resources/Documentation/Filesystem-SFS2.pdf"
