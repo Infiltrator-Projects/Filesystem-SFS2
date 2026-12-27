@@ -368,7 +368,6 @@ static int read_path(void *volume,const char *path,uint64_t offset,
     return session?finish_reader(session,ifs_sfs2_ro_read(&session->reader,path,offset,out,length)):IFS_FS_INVALID;
 }
 
-#if !defined(IFS_SFS2_FIRMWARE_BUILD)
 /* SmartFilesystem 1.279 empty-volume layout: two roots, a 32-block
  * administration region, root/recycled objects, hash table, clean
  * transaction marker, extent and object-node trees, and free bitmaps.
@@ -532,7 +531,6 @@ static int format_volume(const IfsFsHostRuntimeV2 *h,uint32_t variant,
     atomic_flag_clear_explicit(&format_gate,memory_order_release);
     return rc;
 }
-#endif
 
 #include "offline_metadata.h"
 #include "offline_transaction.h"
@@ -543,20 +541,15 @@ static int format_volume(const IfsFsHostRuntimeV2 *h,uint32_t variant,
  * Do not hold a registry spinlock while invoking a caller's I/O. */
 static int mount(const IfsFsHostRuntimeV2 *h,void **volume,IfsFsVolumeInfoV2 *info)
 {
-#if !defined(IFS_SFS2_FIRMWARE_BUILD)
     if(atomic_flag_test_and_set_explicit(&format_gate,memory_order_acquire)) {
         if(volume)*volume=NULL;
         return IFS_FS_BUSY;
     }
-#endif
     int rc=offline_mount(h,volume,info);
-#if !defined(IFS_SFS2_FIRMWARE_BUILD)
     atomic_flag_clear_explicit(&format_gate,memory_order_release);
-#endif
     return rc;
 }
 
-#if !defined(IFS_SFS2_FIRMWARE_BUILD)
 /* Hosted extent inspection pins the same native reader as CORE.READ. */
 static int map_path(void *volume,const char *path,uint64_t first,
                     IfsFsExtentV2 *out,uint32_t capacity,uint32_t *written)
@@ -649,7 +642,6 @@ static const IfsFsDefragOpsV2 defrag_ops={
     .plan=sfs_plan,.execute=sfs_execute,.verify=sfs_verify,.release_plan=sfs_release,
     .recover=sfs_recover,.map=map_path
 };
-#endif
 static const IfsFsCoreOpsV2 core = {
     .header = {IFS_FS_GROUP_ABI_V2, sizeof(IfsFsCoreOpsV2),
                IFS_FS_GROUP_CORE, 0u,
@@ -669,7 +661,6 @@ static int v2_label(void *volume,char *out,uint32_t capacity,uint32_t *bytes)
     Sfs2Session *session=acquire_reader(volume);
     return session?finish_reader(session,ifs_sfs2_ro_label(&session->reader,out,capacity,bytes)):IFS_FS_INVALID;
 }
-#ifndef IFS_SFS2_FIRMWARE_BUILD
 /* Describe the canonical hosted format. Formatting still checks
  * the actual host layout, sector size, alignment and write lease. */
 static int default_format_profile(IfsFsFormatProfileV2 *p)
@@ -690,19 +681,14 @@ static const IfsFsFormatProfileOpsV2 format_profile_group={
              IFS_FS_GROUP_FORMAT_PROFILE,0u,IFS_FS_FORMAT_PROFILE_DEFAULT},
     .get_default=default_format_profile
 };
-#endif
 
 static const IfsFsVolumeOpsV2 volume = {
     .header = {IFS_FS_GROUP_ABI_V2, sizeof(IfsFsVolumeOpsV2),
                IFS_FS_GROUP_VOLUME,0u,IFS_FS_VOLUME_QUERY|IFS_FS_VOLUME_LABEL_GET
-#if !defined(IFS_SFS2_FIRMWARE_BUILD)
              |IFS_FS_VOLUME_FORMAT|IFS_FS_VOLUME_CHECK|IFS_FS_VOLUME_SYNC
-#endif
     },
     .query = query,.label=v2_label
-#if !defined(IFS_SFS2_FIRMWARE_BUILD)
     ,.format=format_volume,.check=sfs_check,.sync=sfs_sync
-#endif
 };
 static const IfsFsGroupHeaderV2 *group(
     uint32_t id, uint32_t minimum, uint32_t maximum)
@@ -712,35 +698,23 @@ static const IfsFsGroupHeaderV2 *group(
         return NULL;
     if (id == IFS_FS_GROUP_CORE)
         return &core.header;
-#ifndef IFS_SFS2_FIRMWARE_BUILD
     if (id == IFS_FS_GROUP_FORMAT_PROFILE) return &format_profile_group.header;
-#endif
     if (id == IFS_FS_GROUP_VOLUME)
         return &volume.header;
-#if !defined(IFS_SFS2_FIRMWARE_BUILD)
     if(id==IFS_FS_GROUP_DEFRAG)return &defrag_ops.header;
     if(id==IFS_FS_GROUP_ALLOCATION)return &allocation_ops.header;
-#endif
     return NULL;
 }
 __attribute__((used,retain,section(".ifsmeta")))
 static const char identity[]="IFS-MODULE:sfs2:common2";
 static const IfsFsModuleApiV2 api = {
     IFS_FS_COMMON_ABI_V2, sizeof(IfsFsModuleApiV2), "sfs2",
-#if defined(IFS_SFS2_FIRMWARE_BUILD)
-    IFS_FS_PROFILE_FREESTANDING|IFS_FS_PROFILE_FIRMWARE,
-#else
     (IFS_FS_PROFILE_HOSTED | IFS_FS_PROFILE_FREESTANDING | IFS_FS_PROFILE_FIRMWARE),
-#endif
     IFS_FS_GROUP_BIT(IFS_FS_GROUP_CORE) |
         IFS_FS_GROUP_BIT(IFS_FS_GROUP_VOLUME)
-#ifndef IFS_SFS2_FIRMWARE_BUILD
         | IFS_FS_GROUP_BIT(IFS_FS_GROUP_FORMAT_PROFILE)
-#endif
 
-#if !defined(IFS_SFS2_FIRMWARE_BUILD)
         |IFS_FS_GROUP_BIT(IFS_FS_GROUP_DEFRAG)|IFS_FS_GROUP_BIT(IFS_FS_GROUP_ALLOCATION)
-#endif
         ,
     group
 };

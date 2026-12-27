@@ -23,11 +23,13 @@ Native SFS2 allocation roots and redundant geometry must agree; reject inconsist
 
 ## 3. Common V2 implementation and capabilities
 
-The source-owned hosted Common V2 descriptor exposes CORE probe, mount/unmount, stat, list and read, VOLUME query, label retrieval and format, ALLOCATION map and DEFRAG extent map. There is no general writable namespace or relocation execution/recovery capability. Hosted formatting is distinct from the read-only firmware profile. The canonical entry point is `infiltrator_filesystem_api_v2`. Consumers must negotiate the actual profile and operation masks and use bounded, partition-relative host I/O. A source-level callback does not by itself establish that every format variant or host profile is qualified.
+The same self-contained SFS2.so handles hosted and Boot access. The offline writer accepts the 4096-byte formatter profile with both root copies, a single extent leaf, one object-node leaf and the root directory containing the native recycled directory and ordinary files. It uses 16-byte extent records and a 48-bit file length. It supports creation, range writes, ownership checks, file extent maps, allocation paging, relocation with optional free growth gaps and explicit recovery. Other layouts retain their existing reader support.
 
 ## 4. Integrity, mutation, allocation and recovery
 
-No general mutation or relocation/recovery claim follows from these callbacks. Validate independent media, interrupted writes and recovery separately. For destructive operations, require the applicable exclusive writable host, durability contract and format-specific validation. Never silently substitute a kernel or FUSE driver or treat a rejected or unavailable operation as success. Preserve original disk-format semantics; relocation and recovery are separate from ordinary file I/O.
+The driver requires exclusive durable storage. It copies changed data to disjoint blocks and reads it back before publishing a native SFS transaction. It writes literal longword runs to TRST blocks that are free in both allocation maps. It flushes the transaction before publishing TRFA, applies the metadata and flushes it before restoring TROK. Recovery accepts only the bounded complete-block encoding. It reconciles directory entries, object ownership, hash chains, allocation and free counts before applying any changes. A damaged or unrecognised transaction is refused.
+
+New names are restricted to printable ASCII. The writer does not support arbitrary existing directory trees, links, deletion, multi-level extent trees, alternative transaction encodings or general repair. The native update tests cover two logical sector sizes, read-only refusal, corrupted log rejection and replay after reopening. They do not establish original Amiga OS interoperability or hardware power-loss safety.
 
 ## 5. Build, installation and release
 
@@ -35,7 +37,7 @@ The target installation is `/System/Filesystems/SFS2.so` and `/System/Resources/
 
 ## 6. Qualification and limitations
 
-[Recorded qualification workflow](https://github.com/Infiltrator-Projects/Filesystem-SFS2/actions/runs/45516226055) · [Current workflows](https://github.com/Infiltrator-Projects/Filesystem-SFS2/actions?query=branch%3Amain). A successful workflow establishes the tested scope only, not complete original-format parity, physical-media crash safety, or production BOOT/kernel integration. Use disposable images for destructive qualification.
+[Historical qualification workflow](https://github.com/Infiltrator-Projects/Filesystem-SFS2/actions/runs/45516226055) · [Current workflows](https://github.com/Infiltrator-Projects/Filesystem-SFS2/actions?query=branch%3Amain). A successful workflow establishes the tested scope only, not complete original-format parity, physical-media crash safety, or production BOOT/kernel integration. Use disposable images for destructive qualification.
 
 ## 7. Technical references and provenance
 

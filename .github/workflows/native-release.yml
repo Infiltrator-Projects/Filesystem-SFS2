@@ -129,4 +129,4 @@ jobs:
           fi
           gh release create "$tag" dist/*.deb dist/*.run --target "$GITHUB_SHA" \
             --title "SFS2 Common V2 filesystem release $version" \
-            --notes "SFS2 Common V2 standalone filesystem driver, packaged as one .so and one manual. Tested with namespace and corrupted disposable images. Not yet qualified by a V2-capable BOOT consumer."
+            --notes "SFS2 offline root file updates, checked transaction replay and relocation for the 4096-byte profile. See README for profile restrictions and outstanding original-system qualification."
