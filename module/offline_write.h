@@ -151,7 +151,7 @@ static int rebuild_leaf(Medium *m,unsigned change,const Span *replacement,unsign
             uint8_t *pos=leaf+16+at*STRIDE;
             fmt32(pos,r.key);fmt32(pos+4,j+1<count?spans[j+1].key:0);
             fmt32(pos+8,j?spans[j-1].key:f->node|UINT32_C(0x80000000));
-            longword(entry+12)write
+            fmt32(pos+12,r.n);
             entries++;
         }
     }
