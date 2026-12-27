@@ -196,9 +196,9 @@ int main(int argc,char **argv)
     core=(const IfsFsCoreOpsV2 *)ifs_fs_group_v2(api,IFS_FS_GROUP_CORE);
     ops=(const IfsFsVolumeOpsV2 *)ifs_fs_group_v2(api,IFS_FS_GROUP_VOLUME);
     CHECK(core && ops && core->probe && core->mount && core->unmount && ops->query);
-    CHECK(!core->write && !core->create && !ops->repair);
+    CHECK(core->write && core->create && ops->check && !ops->repair);
     const IfsFsDefragOpsV2 *map=(const void *)ifs_fs_group_v2(api,IFS_FS_GROUP_DEFRAG);
-    CHECK(map && map->header.capabilities==IFS_FS_DEFRAG_MAP && map->map);
+    CHECK(map && map->header.capabilities==IFS_FS_DEFRAG_ALL && map->map && map->recover);
     CHECK(ops->format!=NULL);
     host.abi_version=IFS_FS_HOST_ABI_V2;
     host.structure_bytes=sizeof(host);

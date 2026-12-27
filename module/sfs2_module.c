@@ -235,7 +235,8 @@ static IfsFsReadOnlySessionsV2 sessions = IFS_FS_RO_SESSIONS_INIT_V2;
  * Common V2 generation handles, never raw caller pointers. */
 typedef struct {
     uintptr_t cookie;
-    unsigned active;
+    unsigned active,offline,updating,dirty;
+    void *schedule;
     IfsSfs2Reader reader;
     uint32_t bitmap_base;
 } Sfs2Session;
@@ -253,7 +254,7 @@ static Sfs2Session *acquire_reader(void *handle)
     for (uint32_t i=0;i<IFS_FS_RO_MAX_SESSIONS_V2;++i)
         if (readers[i].cookie==token &&
             sessions.slots[i].cookie==token &&
-            readers[i].active!=UINT_MAX) {
+            !readers[i].updating && !readers[i].dirty && readers[i].active!=UINT_MAX) {
             ++readers[i].active;
             result=&readers[i];
             break;
@@ -332,7 +333,7 @@ static int unmount(void *volume)
     for(uint32_t i=0u;i<IFS_FS_RO_MAX_SESSIONS_V2;++i)
         if(readers[i].cookie==(uintptr_t)volume &&
            sessions.slots[i].cookie==(uintptr_t)volume) {
-            if (readers[i].active) rc=IFS_FS_BUSY;
+            if (readers[i].active || readers[i].updating || readers[i].schedule) rc=IFS_FS_BUSY;
             else {
                 /* Retire both records atomically; slot reuse cannot race
                  * cleanup of a previous generation's reader. */
@@ -533,6 +534,11 @@ static int format_volume(const IfsFsHostRuntimeV2 *h,uint32_t variant,
 }
 #endif
 
+#include "offline_metadata.h"
+#include "offline_transaction.h"
+#include "offline_write.h"
+#include "offline_schedule.h"
+
 /* Serialize mount publication against the hosted exclusive formatter.
  * Do not hold a registry spinlock while invoking a caller's I/O. */
 static int mount(const IfsFsHostRuntimeV2 *h,void **volume,IfsFsVolumeInfoV2 *info)
@@ -543,7 +549,7 @@ static int mount(const IfsFsHostRuntimeV2 *h,void **volume,IfsFsVolumeInfoV2 *in
         return IFS_FS_BUSY;
     }
 #endif
-    int rc=mount_impl(h,volume,info);
+    int rc=offline_mount(h,volume,info);
 #if !defined(IFS_SFS2_FIRMWARE_BUILD)
     atomic_flag_clear_explicit(&format_gate,memory_order_release);
 #endif
@@ -639,15 +645,17 @@ static const IfsFsAllocationOpsV2 allocation_ops={
 };
 static const IfsFsDefragOpsV2 defrag_ops={
     .header={IFS_FS_GROUP_ABI_V2,sizeof(defrag_ops),IFS_FS_GROUP_DEFRAG,0u,
-             IFS_FS_DEFRAG_MAP},
-    .map=map_path
+             IFS_FS_DEFRAG_ALL},
+    .plan=sfs_plan,.execute=sfs_execute,.verify=sfs_verify,.release_plan=sfs_release,
+    .recover=sfs_recover,.map=map_path
 };
 #endif
 static const IfsFsCoreOpsV2 core = {
     .header = {IFS_FS_GROUP_ABI_V2, sizeof(IfsFsCoreOpsV2),
                IFS_FS_GROUP_CORE, 0u,
                IFS_FS_CORE_PROBE | IFS_FS_CORE_MOUNT |
-               IFS_FS_CORE_STAT | IFS_FS_CORE_LIST | IFS_FS_CORE_READ},
+               IFS_FS_CORE_STAT | IFS_FS_CORE_LIST | IFS_FS_CORE_READ|IFS_FS_CORE_CREATE|IFS_FS_CORE_WRITE},
+    .create=sfs_new,.write=sfs_write_range,
     .probe = probe,
     .mount = mount,
     .unmount = unmount,
@@ -688,12 +696,12 @@ static const IfsFsVolumeOpsV2 volume = {
     .header = {IFS_FS_GROUP_ABI_V2, sizeof(IfsFsVolumeOpsV2),
                IFS_FS_GROUP_VOLUME,0u,IFS_FS_VOLUME_QUERY|IFS_FS_VOLUME_LABEL_GET
 #if !defined(IFS_SFS2_FIRMWARE_BUILD)
-             |IFS_FS_VOLUME_FORMAT
+             |IFS_FS_VOLUME_FORMAT|IFS_FS_VOLUME_CHECK|IFS_FS_VOLUME_SYNC
 #endif
     },
     .query = query,.label=v2_label
 #if !defined(IFS_SFS2_FIRMWARE_BUILD)
-    ,.format=format_volume
+    ,.format=format_volume,.check=sfs_check,.sync=sfs_sync
 #endif
 };
 static const IfsFsGroupHeaderV2 *group(
