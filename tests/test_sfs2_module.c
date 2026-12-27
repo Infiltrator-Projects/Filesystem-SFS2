@@ -423,6 +423,22 @@ int main(int argc,char **argv)
         fail_reads=0;
         CHECK(pread(fd,readback,sizeof(readback),0)==(ssize_t)sizeof(readback));
         CHECK(memcmp(data,readback,sizeof(data))==0); /* strictly read-only */
+        /* Distinguish a valid native first-extent owner from the wrong
+         * file, and from an owner marker in the middle of a chain. */
+        {
+            unsigned char *leaf=data+6u*BS;
+            for(unsigned i=0;i<4;i++){
+                be32(leaf+24u,i==3?0u:i==1?UINT32_C(0x80000005):UINT32_C(0x80000003));
+                be32(leaf+56u,i==2?UINT32_C(0x80000003):9u);
+                be32(leaf+4u,checksum(leaf));
+                CHECK(update(fd,data)==0);
+                int want=i==1||i==2?IFS_FS_CORRUPT:IFS_FS_OK;
+                CHECK(core->read(volume,"/KERNEL.BIN",0u,bytes,1u)==want);
+                IfsFsExtentV2 x[2];uint32_t got=0u;
+                CHECK(map->map(volume,"/KERNEL.BIN",0u,x,2u,&got)==want);
+                CHECK(got==(want==IFS_FS_OK?2u:0u));
+            }
+        }
         /* A separately checksummed later container must not provide a
          * second case-folded pathname identity accepted by V2 STAT/READ. */
         {
