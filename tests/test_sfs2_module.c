@@ -175,12 +175,11 @@ int main(int argc,char **argv)
         api=resolve ? resolve() : NULL;
         CHECK(api!=NULL);
         CHECK(api->runtime_profiles==
-              (argc==3 ? IFS_FS_PROFILE_HOSTED :
-               (IFS_FS_PROFILE_FIRMWARE|IFS_FS_PROFILE_FREESTANDING)));
+              (IFS_FS_PROFILE_HOSTED | IFS_FS_PROFILE_FREESTANDING | IFS_FS_PROFILE_FIRMWARE));
     } else {
         CHECK(argc==1);
         api=infiltrator_filesystem_api_v2();
-        CHECK(api->runtime_profiles==IFS_FS_PROFILE_HOSTED);
+        CHECK(api->runtime_profiles==(IFS_FS_PROFILE_HOSTED | IFS_FS_PROFILE_FREESTANDING | IFS_FS_PROFILE_FIRMWARE));
     }
     const IfsFsCoreOpsV2 *core;
     const IfsFsVolumeOpsV2 *ops;
@@ -199,10 +198,8 @@ int main(int argc,char **argv)
     CHECK(core && ops && core->probe && core->mount && core->unmount && ops->query);
     CHECK(!core->write && !core->create && !ops->repair);
     const IfsFsDefragOpsV2 *map=(const void *)ifs_fs_group_v2(api,IFS_FS_GROUP_DEFRAG);
-    if(api->runtime_profiles==IFS_FS_PROFILE_HOSTED)
-        CHECK(map && map->header.capabilities==IFS_FS_DEFRAG_MAP && map->map);
-    else CHECK(!map);
-    CHECK((ops->format!=NULL)==(api->runtime_profiles==IFS_FS_PROFILE_HOSTED));
+    CHECK(map && map->header.capabilities==IFS_FS_DEFRAG_MAP && map->map);
+    CHECK(ops->format!=NULL);
     host.abi_version=IFS_FS_HOST_ABI_V2;
     host.structure_bytes=sizeof(host);
     host.capabilities=IFS_FS_HOST_READ_ONLY;
