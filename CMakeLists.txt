@@ -34,12 +34,20 @@ set_target_properties(sfs2-driver PROPERTIES NO_SONAME TRUE)
 target_include_directories(sfs2-driver PRIVATE "${infiltratr_common_SOURCE_DIR}/include")
 target_compile_options(sfs2-driver PRIVATE -ffunction-sections -fdata-sections -fvisibility=hidden
   -ffreestanding -fno-builtin -fno-stack-protector -fno-tree-loop-distribute-patterns -mno-red-zone -mgeneral-regs-only -fcf-protection=none -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0)
-target_link_options(sfs2-driver PRIVATE
-  -ffreestanding -fno-builtin -fno-stack-protector -fno-tree-loop-distribute-patterns -mno-red-zone -mgeneral-regs-only -fcf-protection=none -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0
-  -nostdlib -Wl,-Bsymbolic,-z,defs,-z,noexecstack,-z,relro,-z,now,-z,nopack-relative-relocs,-z,max-page-size=4096 -Wl,--gc-sections)
-add_custom_command(TARGET sfs2-driver POST_BUILD
-  COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/tests/check-single-driver.sh" "$<TARGET_FILE:sfs2-driver>"
-  VERBATIM)
+# GCC training and sanitizer runs use compiler instrumentation. Never install
+# those temporary objects. The final profile-use build must pass the ELF audit.
+if("${CMAKE_C_FLAGS} ${CMAKE_C_FLAGS_RELEASE} ${CMAKE_SHARED_LINKER_FLAGS}" MATCHES "-f(profile-generate|sanitize)")
+  set(IFS_TEST_INSTRUMENTED TRUE)
+  target_link_options(sfs2-driver PRIVATE -Wl,-Bsymbolic)
+  install(CODE [[message(FATAL_ERROR "Instrumented test output cannot be installed")]])
+else()
+  target_link_options(sfs2-driver PRIVATE
+    -ffreestanding -fno-builtin -fno-stack-protector -fno-tree-loop-distribute-patterns -mno-red-zone -mgeneral-regs-only -fcf-protection=none -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0
+    -nostdlib -Wl,-Bsymbolic,-z,defs,-z,noexecstack,-z,relro,-z,now,-z,nopack-relative-relocs,-z,max-page-size=4096 -Wl,--gc-sections)
+  add_custom_command(TARGET sfs2-driver POST_BUILD
+    COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/tests/check-single-driver.sh" "$<TARGET_FILE:sfs2-driver>"
+    VERBATIM)
+endif()
 if(BUILD_TESTING)
     add_executable(sfs2-native-format-test tests/test_format.c)
   target_link_libraries(sfs2-native-format-test PRIVATE InfiltratrCommon::Common ${CMAKE_DL_LIBS})
@@ -53,9 +61,11 @@ if(BUILD_TESTING)
     add_test(NAME sfs2-independent-module COMMAND sfs2-module-test)
     add_test(NAME sfs2-freestanding-real-namespace
         COMMAND sfs2-module-test "$<TARGET_FILE:sfs2-driver>")
-    add_test(NAME sfs2-freestanding-v2-elf
+    if(NOT IFS_TEST_INSTRUMENTED)
+      add_test(NAME sfs2-freestanding-v2-elf
         COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_firmware_v2.sh"
             "$<TARGET_FILE:sfs2-driver>" "$<TARGET_FILE:sfs2-driver>")
+    endif()
     add_test(NAME sfs2-production-v2-exports
         COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_v2_exports.sh"
                 "$<TARGET_FILE:sfs2-driver>")
