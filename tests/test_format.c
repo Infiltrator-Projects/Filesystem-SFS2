@@ -9,7 +9,7 @@
 #include <unistd.h>
 #include <dlfcn.h>
 #include <sys/random.h>
-typedef struct {int fd;uint32_t sector;uint64_t bytes;unsigned writes;} Media;
+typedef struct {int fd;uint32_t sector;uint64_t bytes;unsigned writes,flushes,cut;} Media;
 static int rd(void *ctx,uint64_t at,void *p,uint32_t n)
 {
     Media *m=ctx;
@@ -23,7 +23,7 @@ static int wr(void *ctx,uint64_t at,const void *p,uint32_t n)
     ++m->writes;
     return pwrite(m->fd,p,n,(off_t)at)==(ssize_t)n?0:-1;
 }
-static int flush(void *ctx){return fsync(((Media*)ctx)->fd);}
+static int flush(void *ctx){Media *m=ctx;int rc=fsync(m->fd);return ++m->flushes==m->cut?-1:rc;}
 static void *allocate(void *ctx,size_t n){(void)ctx;return malloc(n);}
 static void release(void *ctx,void *p){(void)ctx;free(p);}
 static int entropy(void *ctx,void *p,uint32_t n)
@@ -97,8 +97,52 @@ int main(int argc,char **argv)
     CHECK(core->directory_entry(mount,"/",1u,&entry)==IFS_FS_END);
     CHECK(core->stat(mount,"/.recycled",&entry)==IFS_FS_OK && entry.type==IFS_FS_ENTRY_DIRECTORY);
     CHECK(vol->format(&h,variant,"NativeSFS",0u)==IFS_FS_BUSY);
+    CHECK(core->create(mount,"/x",IFS_FS_ENTRY_FILE)==IFS_FS_ACCESS);
+    CHECK(core->write(mount,"/x",0,"x",1)==IFS_FS_ACCESS);
     CHECK(core->unmount(mount)==IFS_FS_OK);
-    CHECK(core->mount(&h,&mount,&info)==IFS_FS_ACCESS && !mount);
+    int opened=core->mount(&h,&mount,&info);
+    if(opened)fprintf(stderr,"Offline mount returned %d\n",opened);
+    CHECK(opened==IFS_FS_OK&&mount);
+    void *other=NULL;
+    CHECK(core->mount(&ro,&other,&info)==IFS_FS_BUSY&&!other);
+    CHECK(core->create(mount,"/ONE",IFS_FS_ENTRY_FILE)==IFS_FS_OK);
+    CHECK(core->create(mount,"/one",IFS_FS_ENTRY_FILE)==IFS_FS_EXISTS);
+    CHECK(core->create(mount,"/TWO",IFS_FS_ENTRY_FILE)==IFS_FS_OK);
+    unsigned char payload[9107],check[9107];
+    for(unsigned i=0;i<sizeof(payload);i++)payload[i]=(unsigned char)(i*17u+1);
+    CHECK(core->write(mount,"/ONE",0,payload,4096)==0);
+    CHECK(core->write(mount,"/TWO",0,payload,4096)==0);
+    CHECK(core->write(mount,"/one",4096,payload+4096,sizeof(payload)-4096)==0);
+    CHECK(core->write(mount,"/one",4095,"xy",2)==0);
+    memcpy(payload+4095,"xy",2);
+    CHECK(core->read(mount,"/ONE",0,check,sizeof(check))==0&&!memcmp(payload,check,sizeof(check)));
+    const IfsFsDefragOpsV2 *d=(const void *)ifs_fs_group_v2(api,IFS_FS_GROUP_DEFRAG);
+    uint64_t changed=99;
+    CHECK(d&&vol->check(mount,0,&changed)==0&&changed==0);
+    void *plan=NULL;CHECK(d->plan(mount,"/",10,&plan)==0&&plan);
+    CHECK(core->write(mount,"/ONE",0,"x",1)==IFS_FS_BUSY);
+    m.flushes=0;m.cut=3;
+    CHECK(d->execute(mount,plan,&changed)==IFS_FS_IO_ERROR&&m.flushes==3);
+    d->release_plan(mount,plan);m.cut=0;
+    CHECK(core->unmount(mount)==0);
+    CHECK(core->mount(&ro,&mount,&info)!=0&&!mount);
+    unsigned char pointer[4];CHECK(pread(m.fd,pointer,4,4*4096+12)==4);
+    off_t log=(off_t)(((uint32_t)pointer[0]<<24)|((uint32_t)pointer[1]<<16)|
+                        ((uint32_t)pointer[2]<<8)|pointer[3])*4096;
+    CHECK(log>33*4096&&(uint64_t)log<m.bytes);
+    unsigned char fault;CHECK(pread(m.fd,&fault,1,log+112)==1);fault^=1;
+    CHECK(pwrite(m.fd,&fault,1,log+112)==1);
+    unsigned before=m.writes;
+    CHECK(core->mount(&h,&mount,&info)==IFS_FS_CORRUPT&&!mount&&before==m.writes);
+    fault^=1;CHECK(pwrite(m.fd,&fault,1,log+112)==1);
+    CHECK(core->mount(&h,&mount,&info)==0);
+    CHECK(d->recover(mount,0,&changed)==0&&changed==1);
+    CHECK(d->recover(mount,0,&changed)==0&&changed==0);
+    CHECK(d->plan(mount,"/",10,&plan)==0&&d->execute(mount,plan,&changed)==0);
+    CHECK(d->verify(mount,plan)==0);d->release_plan(mount,plan);
+    CHECK(core->unmount(mount)==0&&core->mount(&ro,&mount,&info)==0);
+    CHECK(core->read(mount,"/ONE",0,check,sizeof(check))==0&&!memcmp(payload,check,sizeof(check)));
+    CHECK(vol->check(mount,0,&changed)==0&&!changed&&core->unmount(mount)==0);
     unsigned char primary[4096],alternate[4096];
     CHECK(pread(m.fd,primary,sizeof(primary),0)==(ssize_t)sizeof(primary));
     CHECK(pread(m.fd,alternate,sizeof(alternate),(off_t)(m.bytes-4096u))==(ssize_t)sizeof(alternate));

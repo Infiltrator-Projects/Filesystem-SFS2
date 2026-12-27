@@ -126,7 +126,7 @@ static int census_sfs(Medium *m)
        longword(root+28)!=1||longword(root+36)!=3||longword(root+40)!=7||root[24+RECORD-1]!=128||
        longword(d+12)!=1||longword(d+16)||longword(d+20)||longword(d+28)!=2||
        longword(d+36)||longword(d+40)||d[24+RECORD-1]!=135||
-       memcmp(d+24+RECORD,".recycled",11)||leaf[14]!=1||leaf[15]!=STRIDE||
+       memcmp(d+24+RECORD,".recycled",sizeof(".recycled"))||d[24+RECORD+10]||leaf[14]!=1||leaf[15]!=STRIDE||
        word(leaf+12)>RUN_MAX)return IFS_FS_UNSUPPORTED;
     unsigned keys=word(leaf+12),end=FMT_BITMAP+m->maps,claimed=0;
     for(unsigned j=0;j<keys;j++){
