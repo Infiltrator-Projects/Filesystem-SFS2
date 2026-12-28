@@ -161,10 +161,10 @@ static int rebuild_leaf(Medium *m,unsigned change,const Span *replacement,unsign
 static int copy_ranges(Medium *m,Medium *next,unsigned file,uint64_t at,
                        const uint8_t *src,unsigned bytes,unsigned dest)
 {
-    Regular *f=m->file+file;uint64_t size=f->size>at+bytes?f->size:at+bytes;
+    Regular *f=m->file+file;uint64_t size=!bytes&&!dest?at:(f->size>at+bytes?f->size:at+bytes);
     if(STRIDE==14&&size>UINT32_MAX)return IFS_FS_UNSUPPORTED;
     unsigned count=block_count(size),old=block_count(f->size);
-    if(count-old>m->free)return IFS_FS_NO_SPACE;
+    if(count>old&&count-old>m->free)return IFS_FS_NO_SPACE;
     unsigned run=0,offset=0,search=FMT_BITMAP+m->maps,nr=0;
     Span replacement[RUN_MAX];uint8_t buffer[B];
     for(unsigned i=0;i<count;i++){
@@ -203,7 +203,11 @@ static int copy_ranges(Medium *m,Medium *next,unsigned file,uint64_t at,
             replacement[nr++]=(Span){block,1};
         }
     }
-    next->free-=count-old;
+    for(;run<f->number;run++,offset=0){
+        Span x=m->runs[f->first+run];
+        for(unsigned j=offset;j<x.n;j++)assign(next,x.key+j,1);
+    }
+    next->free=next->free+old-count;
     return rebuild_leaf(next,file,replacement,nr,size);
 }
 static int change_file(Sfs2Session *s,Medium *m,unsigned file,uint64_t at,
@@ -228,3 +232,71 @@ static int sfs_write_range(void *handle,const char *path,uint64_t at,const void 
     else if(n)rc=change_file(s,m,(unsigned)file,at,src,n,0);
     return unpin(s,m,rc);
 }
+
+/* Keep the recycled directory and rebuild the compact hash and extent indices
+ * together. No modified block is published until commit_sfs validates ownership. */
+static int pack_objects(const Medium *m,Medium *next,unsigned change,const char *to,unsigned n)
+{
+    uint8_t *hash=next->blocks[3],*nodes=next->blocks[6],*dir=next->blocks[7];
+    fmt_header(hash,block_id(3),3);fmt32(hash+12,1);
+    fmt_header(nodes,block_id(6),6);fmt32(nodes+12,1);fmt32(nodes+16,1);fmt32(nodes+20,2);
+    for(unsigned i=0;i<4;i++)fmt32(nodes+40+10*i,UINT32_MAX);
+    index_entry(hash,nodes,2,".recycled");
+    unsigned at=24+((RECORD+12)&~1u);memset(dir+at,0,B-at);
+    next->files=0;
+    for(unsigned i=0;i<m->files;i++){
+        const Regular *f=m->file+i;
+        if(i==change&&!to){
+            for(unsigned r=0;r<f->number;r++){
+                Span x=m->runs[f->first+r];
+                for(unsigned j=0;j<x.n;j++)assign(next,x.key+j,1);
+                next->free+=x.n;
+            }
+            continue;
+        }
+        const uint8_t *old=m->blocks[7]+f->pos;
+        const char *name=i==change?to+1:(const char *)old+RECORD;
+        unsigned len=i==change?n:f->name_len;
+        if(at+RECORD+len+2>B)return IFS_FS_NO_SPACE;
+        Regular *out=next->file+next->files;*out=*f;
+        out->pos=at;out->name_len=len;out->node=7+next->files++;
+        memcpy(dir+at,old,RECORD);fmt32(dir+at+4,out->node);
+        memcpy(dir+at+RECORD,name,len);
+        index_entry(hash,nodes,out->node,name);
+        at+=(RECORD+len+3)&~1u;
+    }
+    return rebuild_leaf(next,FILE_MAX,NULL,0,0);
+}
+static int edit_file(void *handle,const char *path,const char *to,uint64_t size,unsigned op)
+{
+    unsigned n;int rc=safe_name(path,&n);if(rc)return rc;
+    if(op==IFS_FS_CORE_RENAME){rc=safe_name(to,&n);if(rc)return rc;}
+    Sfs2Session *s;rc=pin(handle,1,0,&s);if(rc)return rc;
+    Medium *m=NULL;rc=s->schedule?IFS_FS_BUSY:open_medium(&s->reader.host,0,&m);
+    if(rc)return unpin(s,m,rc);
+    int index=lookup_regular(m,path+1);
+    if(index<0)return unpin(s,m,IFS_FS_NOT_FOUND);
+    unsigned i=(unsigned)index;
+    if(op==IFS_FS_CORE_TRUNCATE){
+        if(size>s->reader.host.volume_bytes)return unpin(s,m,IFS_FS_NO_SPACE);
+        rc=size==m->file[i].size?IFS_FS_OK:change_file(s,m,i,size,NULL,0,0);
+        return unpin(s,m,rc);
+    }
+    if(to){
+        int other=lookup_regular(m,to+1);
+        if(equal_name((const uint8_t *)".recycled",to+1)||(other>=0&&other!=index))
+            return unpin(s,m,IFS_FS_EXISTS);
+    }
+    Medium *next=duplicate(m);if(!next)return unpin(s,m,IFS_FS_NO_MEMORY);
+    rc=pack_objects(m,next,i,to,n);
+    if(rc)discard_memory(m->host,next);
+    else rc=submit(s,m,next);
+    return unpin(s,m,rc);
+}
+
+static int remove_regular(void *h,const char *p)
+{return edit_file(h,p,NULL,0,IFS_FS_CORE_REMOVE);}
+static int rename_regular(void *h,const char *p,const char *to)
+{return edit_file(h,p,to,0,IFS_FS_CORE_RENAME);}
+static int truncate_regular(void *h,const char *p,uint64_t bytes)
+{return edit_file(h,p,NULL,bytes,IFS_FS_CORE_TRUNCATE);}
