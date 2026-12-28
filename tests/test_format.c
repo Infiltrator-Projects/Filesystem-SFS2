@@ -254,6 +254,75 @@ int main(int argc,char **argv)
         CHECK(!core->unmount(mount));
         puts("Nested directory indices, cross-parent transaction replay, subtree relocation and slot reuse PASS");
     }
+    /* Span three root containers and two child containers. Long names
+     * force actual OBJC links even with the larger of the two capacities. */
+    {
+        char paths[105][120];
+        unsigned char head[24],tail[24];
+        CHECK(!vol->format(&h,variant,"Chains",0));
+        CHECK(!core->mount(&h,&mount,&info));
+        CHECK(!core->create(mount,"/Sub",IFS_FS_ENTRY_DIRECTORY));
+        for(unsigned i=0;i<105;i++){
+            unsigned prefix=i<68?1u:5u;
+            memcpy(paths[i],i<68?"/":"/Sub/",prefix);
+            char *p=paths[i]+prefix;
+            memset(p,'x',107);p[107]=0;
+            p[0]=(char)('A'+i/26);p[1]=(char)('A'+i%26);
+            CHECK(!core->create(mount,paths[i],IFS_FS_ENTRY_FILE));
+        }
+        CHECK(!core->write(mount,paths[67],0,payload,sizeof payload));
+        CHECK(!core->write(mount,paths[104],0,payload,4096));
+        CHECK(!vol->check(mount,0,&changed)&&!changed);
+        CHECK(!core->unmount(mount));
+        CHECK(!core->mount(&ro,&mount,&info));
+        CHECK(!core->directory_entry(mount,"/",69,&entry)&&!strcmp(name,paths[67]+1));
+        CHECK(core->directory_entry(mount,"/",70,&entry)==IFS_FS_END);
+        CHECK(!core->directory_entry(mount,"/sub",36,&entry)&&!strcmp(name,paths[104]+5));
+        CHECK(core->directory_entry(mount,"/sub",37,&entry)==IFS_FS_END);
+        CHECK(!core->read(mount,paths[67],0,check,sizeof check)&&!memcmp(payload,check,sizeof check));
+        CHECK(!core->unmount(mount));
+        unsigned block=7,prev=0;
+        for(unsigned j=0;j<3;j++){
+            CHECK(pread(m.fd,head,24,(off_t)block*4096)==24);
+            CHECK(!memcmp(head,"OBJC",4)&&head[11]==block&&head[15]==1);
+            CHECK(!(head[20]|head[21]|head[22])&&head[23]==prev);
+            CHECK(!(head[16]|head[17]|head[18]));
+            if(j<2){
+                CHECK(head[19]>=8&&head[19]<=32);
+                prev=block;block=head[19];
+            }else CHECK(!head[19]);
+        }
+        /* Exchange complete words to preserve the native checksum while
+         * breaking the backlink. Refuse the volume without touching it. */
+        memcpy(tail,head,24);
+        memcpy(tail+16,head+20,4);memcpy(tail+20,head+16,4);
+        CHECK(pwrite(m.fd,tail,24,(off_t)block*4096)==24);
+        before=m.writes;
+        CHECK(core->mount(&h,&mount,&info)==IFS_FS_CORRUPT&&!mount&&before==m.writes);
+        CHECK(pwrite(m.fd,head,24,(off_t)block*4096)==24);
+        CHECK(!core->mount(&h,&mount,&info));
+        m.flushes=0;m.cut=3;
+        CHECK(core->rename(mount,paths[67],"/Sub/Moved")==IFS_FS_IO_ERROR);
+        m.cut=0;
+        CHECK(!core->unmount(mount));
+        CHECK(!core->mount(&h,&mount,&info));
+        CHECK(!d->recover(mount,0,&changed)&&changed==1);
+        CHECK(!d->recover(mount,0,&changed)&&!changed);
+        CHECK(core->stat(mount,paths[67],&entry)==IFS_FS_NOT_FOUND);
+        CHECK(!core->read(mount,"/sub/moved",0,check,sizeof check)&&!memcmp(payload,check,sizeof check));
+        CHECK(!d->plan(mount,"/Sub",10,&plan));
+        CHECK(!d->execute(mount,plan,&changed)&&!d->verify(mount,plan));
+        d->release_plan(mount,plan);
+        for(unsigned i=0;i<105;i++)if(i!=67&&i!=104)CHECK(!core->remove(mount,paths[i]));
+        CHECK(!vol->check(mount,0,&changed)&&!changed);
+        CHECK(!core->unmount(mount));
+        CHECK(pread(m.fd,head,24,7*4096)==24&&!(head[16]|head[17]|head[18]|head[19]));
+        CHECK(!core->mount(&ro,&mount,&info));
+        CHECK(!core->read(mount,paths[104],0,check,4096)&&!memcmp(payload,check,4096));
+        CHECK(!core->read(mount,"/Sub/Moved",0,check,sizeof check)&&!memcmp(payload,check,sizeof check));
+        CHECK(!core->unmount(mount));
+        puts("Root and nested OBJC growth, back-links, replay, relocation and collapse PASS");
+    }
     /* Alternate the ownership of consecutive blocks. The write which
      * first exceeds one BNDC leaf fails after TRFA is made durable. */
     {

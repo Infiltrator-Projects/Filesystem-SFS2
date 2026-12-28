@@ -183,7 +183,6 @@ static int claim_directory(Medium *m,unsigned block,unsigned owner,unsigned kind
     const uint8_t *data=m->blocks[block];
     if((*bits&bit)||!active_metadata(m,block)||!valid_block(data,block,block_id(kind))||
        longword(data+12)!=owner)return IFS_FS_CORRUPT;
-    if(kind==7&&(longword(data+16)||longword(data+20)))return IFS_FS_UNSUPPORTED;
     *bits|=bit;m->directory_bits|=bit;
     return IFS_FS_OK;
 }
@@ -197,7 +196,7 @@ static int census_sfs(Medium *m)
     if(longword(admin+12)||longword(admin+16)||admin[20]!=32||longword(admin+24)!=1||
        admin[21]||admin[22]||admin[23]||longword(root+12)||longword(root+16)||longword(root+20)||
        longword(root+28)!=1||longword(root+36)!=3||longword(root+40)!=7||root[24+RECORD-1]!=128||
-       longword(d+12)!=1||longword(d+16)||longword(d+20)||longword(d+28)!=2||
+       longword(d+12)!=1||longword(d+20)||longword(d+28)!=2||
        longword(d+36)||longword(d+40)||d[24+RECORD-1]!=135||
        memcmp(d+24+RECORD,".recycled",sizeof(".recycled"))||d[24+RECORD+10])return IFS_FS_UNSUPPORTED;
     /* Additional administration regions need their own ownership walk. */
@@ -239,17 +238,22 @@ static int census_sfs(Medium *m)
             if(!dir->hash)continue;
             parent=dir->node;ht=dir->hash;container=dir->child;
             int rc=claim_directory(m,ht,parent,3,&bits);if(rc)return rc;
-            if(container){
-                rc=claim_directory(m,container,parent,7,&bits);if(rc)return rc;
-            }
         }
         fmt_header(hash,block_id(3),ht);fmt32(hash+12,parent);
         if(!pass){
             index_entry(hash,nodes,2,7,".recycled");
             at+=((RECORD+12)&~1u);
         }
-        if(container){
+        /* Block 7 is the permanent head of the root directory. Every
+         * other OBJC must claim a distinct allocated administration slot
+         * before access. Reuse, cycles and links back to 7 fail here. */
+        unsigned previous=0;
+        while(container){
+            if(pass||previous){
+                int rc=claim_directory(m,container,parent,7,&bits);if(rc)return rc;
+            }
             const uint8_t *data=m->blocks[container];
+            if(longword(data+20)!=previous)return IFS_FS_CORRUPT;
             while(at+RECORD+2<=B&&longword(data+at+4)){
                 const uint8_t *obj=data+at,*name=obj+RECORD;
                 unsigned node=longword(obj+4),kind=obj[RECORD-1],n=0;
@@ -278,6 +282,7 @@ static int census_sfs(Medium *m)
                 m->files++;at+=(RECORD+n+3)&~1u;
             }
             for(unsigned i=at;i<B;i++)if(data[i])return IFS_FS_UNSUPPORTED;
+            previous=container;container=longword(data+16);at=24;
         }
         if(memcmp(hash+12,m->blocks[ht]+12,B-12))return IFS_FS_CORRUPT;
     }

@@ -301,12 +301,16 @@ static int directory_block(Medium *m,unsigned *top,unsigned owner,unsigned kind,
 }
 static int pack_objects(const Medium *m,Medium *next,unsigned changed,const Target *to)
 {
-    unsigned end[FMT_BITMAP]={0},top=FMT_BITMAP;
+    unsigned end[FMT_BITMAP]={0},tail[FMT_BITMAP]={0},top=FMT_BITMAP;
     uint8_t *hash=next->blocks[3],*nodes=next->blocks[6];
     fmt_header(hash,block_id(3),3);fmt32(hash+12,1);
     fmt_header(nodes,block_id(6),6);fmt32(nodes+12,1);fmt32(nodes+16,1);fmt32(nodes+20,2);
     for(unsigned i=0;i<4;i++)fmt32(nodes+40+10*i,UINT32_MAX);
     index_entry(hash,nodes,2,7,".recycled");
+    /* Keep .recycled at the head, dropping any previous overflow chain.
+     * The transaction publishes all links, object locations and hash heads
+     * together after the allocation and extent census has succeeded. */
+    fmt32(next->blocks[7]+16,0);tail[7]=7;
     end[7]=24+((RECORD+12)&~1u);memset(next->blocks[7]+end[7],0,B-end[7]);
     next->directory_bits=0;
     for(unsigned i=0;i<next->files;i++){
@@ -318,7 +322,7 @@ static int pack_objects(const Medium *m,Medium *next,unsigned changed,const Targ
         for(unsigned j=0;j<next->files;j++)if(next->file[j].parent==dir->node){
             rc=directory_block(next,&top,dir->node,7,&dir->child);
             if(rc)return rc;
-            end[dir->child]=24;break;
+            tail[dir->child]=dir->child;end[dir->child]=24;break;
         }
     }
     for(unsigned i=0;i<next->files;i++){
@@ -336,8 +340,18 @@ static int pack_objects(const Medium *m,Medium *next,unsigned changed,const Targ
         if(to&&changed==f->node)name=to->name;
         else if(old)name=(const char *)old+RECORD;
         else return IFS_FS_CORRUPT;
+        const unsigned head=container;
+        container=tail[head];
         unsigned at=end[container],n=(unsigned)strlen(name);
-        if(at+RECORD+n+2>B)return IFS_FS_NO_SPACE;
+        if(at+RECORD+n+2>B){
+            unsigned extra;
+            int rc=directory_block(next,&top,f->parent,7,&extra);
+            if(rc)return rc;
+            fmt32(next->blocks[container]+16,extra);
+            fmt32(next->blocks[extra]+20,container);
+            container=tail[head]=extra;
+            at=end[container]=24;
+        }
         uint8_t *obj=next->blocks[container]+at;
         if(old){
             memcpy(obj,old,RECORD);memcpy(obj+RECORD,name,n+1);
