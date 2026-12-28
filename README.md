@@ -23,13 +23,13 @@ Native SFS2 allocation roots and redundant geometry must agree; reject inconsist
 
 ## 3. Common V2 implementation and capabilities
 
-The same self-contained SFS2.so handles hosted and Boot access. The offline writer accepts the 4096-byte formatter profile with both root copies, a leaf or two-level extent tree, one object-node leaf and the root directory containing the native recycled directory and ordinary files. It uses 16-byte extent records and a 48-bit file length. It supports creation, range writes, ownership checks, file extent maps, allocation paging, relocation with optional free growth gaps and explicit recovery. Other layouts retain their existing reader support.
+The same self-contained SFS2.so handles hosted and Boot access. The offline writer accepts the 4096-byte formatter profile with both root copies, a leaf or two-level extent tree, one object-node leaf, the native recycled directory, ordinary files and nested directories. It uses 16-byte extent records and a 48-bit file length. It supports creation, range writes, ownership checks, file extent maps, allocation paging, relocation with optional free growth gaps and explicit recovery. Other layouts retain their existing reader support.
 
 ## 4. Integrity, mutation, allocation and recovery
 
 The driver requires exclusive durable storage. It copies changed data to disjoint blocks and reads it back before publishing a native SFS transaction. It writes literal longword runs to TRST blocks that are free in both allocation maps. It flushes the transaction before publishing TRFA, applies the metadata and flushes it before restoring TROK. Recovery accepts only the bounded complete-block encoding. It reconciles directory entries, object ownership, hash chains, allocation and free counts before applying any changes. A damaged or unrecognised transaction is refused.
 
-The writer translates UTF-8 to native single-byte names, including 0xA0 through 0xFF. Native limits are 107 bytes for names and 30 bytes for labels. The writer does not support arbitrary existing directory trees, links, deletion, multi-level extent trees, alternative transaction encodings or general repair. The native update tests cover two logical sector sizes, read-only refusal, corrupted log rejection and replay after reopening. They do not establish original Amiga OS interoperability or hardware power-loss safety.
+The writer translates UTF-8 to native single-byte names, including 0xA0 through 0xFF. Native limits are 107 bytes for names and 30 bytes for labels. The writer supports up to 120 ordinary objects, with one native hash table and at most one object container per child directory. Moving a directory preserves the node numbers of all descendants. Directory removal requires an empty directory. Links, active recycling, multi-container directory writes, alternative transaction encodings and general repair remain outside this profile. The native update tests cover two logical sector sizes, read-only refusal, corrupted log rejection and replay after reopening. They do not establish original Amiga OS interoperability or hardware power-loss safety.
 
 ## 5. Build, installation and release
 
@@ -64,7 +64,6 @@ The administration bitmap, extent nodes, objects and changed allocation
 maps share one transaction. After consolidation, an extent tree that fits
 in the root releases its child slots back to the administration area.
 
-The writer handles up to 25 child leaves (6,375 extent records).
-Further administration areas, deeper extent trees and arbitrary directory
-updates remain outside this write profile. Recovery checks the reconstructed
+The 25 optional admin blocks are shared by directory hashes, object containers and extent leaves. Empty directories allocate a hash only. With no subdirectories the writer handles up to 25 child leaves (6,375 extent records).
+Further administration areas, deeper extent trees and arbitrary third-party layouts remain outside this write profile. Recovery checks the reconstructed
 ownership graph before writing any replayed block.

@@ -171,6 +171,89 @@ int main(int argc,char **argv)
     CHECK(core->mount(&ro,&mount,&info)==0);
     CHECK(vol->label(mount,label,sizeof(label),&label_bytes)==0&&label_bytes==5u);
     CHECK(!strcmp(label,"Caf\xc3\xa9")&&core->unmount(mount)==0);
+    /* Exercise a real nested namespace along with file allocation,
+     * subtree relocation, failed publication and admin slot reuse. */
+    {
+        CHECK(!vol->format(&h,variant,"Folders",0));
+        CHECK(!core->mount(&h,&mount,&info));
+        CHECK(!core->create(mount,"/Src",IFS_FS_ENTRY_DIRECTORY));
+        CHECK(!core->create(mount,"/Src/Bin",IFS_FS_ENTRY_DIRECTORY));
+        CHECK(!core->create(mount,"/Boot",IFS_FS_ENTRY_DIRECTORY));
+        CHECK(!core->create(mount,"/Src/Bin/App",IFS_FS_ENTRY_FILE));
+        CHECK(!core->write(mount,"/src/bin/app",0,payload,4096));
+        CHECK(!core->create(mount,"/Boot/App",IFS_FS_ENTRY_FILE));
+        CHECK(!core->write(mount,"/Boot/App",0,payload,4096));
+        CHECK(!core->write(mount,"/src/bin/app",4096,payload+4096,sizeof(payload)-4096));
+        before=m.writes;
+        CHECK(core->create(mount,"/sRC/BIN/App",IFS_FS_ENTRY_DIRECTORY)==IFS_FS_EXISTS);
+        CHECK(core->rename(mount,"/src","/src/bin/loop")==IFS_FS_INVALID);
+        CHECK(core->rename(mount,"/src/bin","/boot/app")==IFS_FS_EXISTS);
+        CHECK(core->remove(mount,"/src")==IFS_FS_BUSY);
+        CHECK(core->truncate(mount,"/src/bin",512)==IFS_FS_INVALID);
+        CHECK(core->write(mount,"/src/bin",0,payload,1)==IFS_FS_INVALID);
+        CHECK(core->create(mount,"/bad/x",IFS_FS_ENTRY_FILE)==IFS_FS_NOT_FOUND);
+        CHECK(core->create(mount,"/boot/../x",IFS_FS_ENTRY_FILE)==IFS_FS_INVALID);
+        CHECK(core->create(mount,"/.RECYCLED",IFS_FS_ENTRY_DIRECTORY)==IFS_FS_EXISTS);
+        CHECK(before==m.writes);
+        CHECK(!d->plan(mount,"/src",10,&plan));
+        CHECK(!d->execute(mount,plan,&changed)&&changed==sizeof(payload));
+        CHECK(!d->verify(mount,plan));d->release_plan(mount,plan);
+        m.flushes=0;m.cut=3;
+        CHECK(core->rename(mount,"/src/bin","/Boot/Tools")==IFS_FS_IO_ERROR);
+        CHECK(m.flushes==3);m.cut=0;
+        CHECK(!core->unmount(mount));
+        CHECK(core->mount(&ro,&mount,&info)!=IFS_FS_OK&&!mount);
+        CHECK(!core->mount(&h,&mount,&info));
+        CHECK(!d->recover(mount,0,&changed)&&changed==1);
+        CHECK(!d->recover(mount,0,&changed)&&changed==0);
+        CHECK(core->stat(mount,"/src/bin",&entry)==IFS_FS_NOT_FOUND);
+        CHECK(!core->read(mount,"/boot/tools/app",0,check,sizeof(check)));
+        CHECK(!memcmp(check,payload,sizeof(payload)));
+        CHECK(!core->remove(mount,"/src"));
+        CHECK(!core->remove(mount,"/Boot/app"));
+        CHECK(!core->create(mount,"/boot/Caf\xc3\xa9",IFS_FS_ENTRY_DIRECTORY));
+        CHECK(!core->rename(mount,"/boot/tools/App","/boot/CAF\xc3\x89/FILE"));
+        CHECK(!core->truncate(mount,"/boot/caf\xc3\xa9/file",4096));
+        CHECK(!core->write(mount,"/boot/caf\xc3\xa9/file",4096,payload+4096,sizeof(payload)-4096));
+        CHECK(!core->remove(mount,"/boot/tools"));
+        CHECK(!core->unmount(mount));
+        CHECK(!core->mount(&ro,&mount,&info));
+        CHECK(!core->directory_entry(mount,"/boot",0,&entry)&&entry.type==IFS_FS_ENTRY_DIRECTORY);
+        CHECK(!strcmp(name,"Caf\xc3\xa9")&&core->directory_entry(mount,"/boot",1,&entry)==IFS_FS_END);
+        CHECK(!core->read(mount,"/boot/CAF\xc3\x89/file",0,check,sizeof(check)));
+        CHECK(!memcmp(check,payload,sizeof(payload)));
+        CHECK(!vol->check(mount,0,&changed)&&!changed);
+        CHECK(!core->unmount(mount));
+        unsigned char raw[32];
+        CHECK(pread(m.fd,raw,32,4096)==32&&raw[28]==0xfe&&raw[31]==15);
+        CHECK(pread(m.fd,raw,32,32*4096)==32&&!memcmp(raw,"HTAB",4));
+        CHECK(pread(m.fd,raw,32,31*4096)==32&&!memcmp(raw,"OBJC",4));
+        CHECK(pread(m.fd,&fault,1,31*4096+15)==1);fault^=1;
+        CHECK(pwrite(m.fd,&fault,1,31*4096+15)==1);
+        before=m.writes;
+        CHECK(core->mount(&h,&mount,&info)==IFS_FS_CORRUPT&&!mount&&before==m.writes);
+        fault^=1;CHECK(pwrite(m.fd,&fault,1,31*4096+15)==1);
+        CHECK(!core->mount(&h,&mount,&info));
+        CHECK(!core->remove(mount,"/boot/caf\xc3\xa9/file"));
+        CHECK(!core->remove(mount,"/boot/caf\xc3\xa9"));
+        CHECK(!core->remove(mount,"/boot"));
+        CHECK(!vol->check(mount,0,&changed)&&!changed);
+        /* Fill every optional slot with an empty directory hash, then
+         * require a child block. Refusal cannot publish a partial tree. */
+        char dirpath[]="/dirA";
+        for(unsigned j=0;j<25;j++){
+            dirpath[4]=(char)('A'+j);
+            CHECK(!core->create(mount,dirpath,IFS_FS_ENTRY_DIRECTORY));
+        }
+        before=m.writes;
+        CHECK(core->create(mount,"/dirA/child",IFS_FS_ENTRY_FILE)==IFS_FS_NO_SPACE);
+        CHECK(before==m.writes);
+        CHECK(!core->remove(mount,"/dirY"));
+        CHECK(!core->create(mount,"/dirA/child",IFS_FS_ENTRY_FILE));
+        CHECK(!vol->check(mount,0,&changed)&&!changed);
+        CHECK(!core->unmount(mount));
+        puts("Nested directory indices, cross-parent transaction replay, subtree relocation and slot reuse PASS");
+    }
     /* Alternate the ownership of consecutive blocks. The write which
      * first exceeds one BNDC leaf fails after TRFA is made durable. */
     {
@@ -208,6 +291,20 @@ int main(int argc,char **argv)
         before=m.writes;
         CHECK(core->mount(&h,&mount,&info)==IFS_FS_CORRUPT&&!mount&&before==m.writes);
         CHECK(pwrite(m.fd,&saved,1,bad_byte)==1);
+        /* Directory hashes and containers share the administration
+         * area with three live extent leaves. Keep every file readable. */
+        CHECK(!core->mount(&h,&mount,&info));
+        CHECK(!core->create(mount,"/Deep",IFS_FS_ENTRY_DIRECTORY));
+        CHECK(!core->rename(mount,names[0],"/Deep/Alpha"));
+        CHECK(!vol->check(mount,0,&changed)&&!changed);
+        CHECK(!core->unmount(mount));
+        CHECK(pread(m.fd,header,32,4096)==32&&header[28]==0xff&&header[29]==0xc0&&header[31]==3);
+        CHECK(!core->mount(&h,&mount,&info));
+        CHECK(!core->read(mount,"/deep/alpha",0,observed,sizeof observed));
+        for(unsigned j=0;j<sizeof observed;j++)CHECK(observed[j]==(unsigned char)j);
+        CHECK(!core->rename(mount,"/Deep/Alpha",names[0]));
+        CHECK(!core->remove(mount,"/Deep"));
+        CHECK(!core->unmount(mount));
         for(unsigned pass=0;pass<2;pass++){
             CHECK(!core->mount(&ro,&mount,&info));
             CHECK(!vol->check(mount,0,&changed)&&!changed);

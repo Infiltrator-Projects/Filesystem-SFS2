@@ -101,30 +101,39 @@ static int sfs_sync(void *handle)
     IfsFsHostRuntimeV2 *h=&s->reader.host;
     return unpin(s,NULL,h->flush(h->context)?IFS_FS_IO_ERROR:IFS_FS_OK);
 }
-static int safe_name(const char *path,char name[108],unsigned *n)
+typedef struct {unsigned parent;int index;char name[108];} Target;
+static int find_path(const Medium *m,const char *path,Target *out)
 {
-    if(!path||path[0]!='/'||!path[1])return IFS_FS_INVALID;
-    int rc=native_component(path+1,name,107u,n);
-    if(rc)return rc;
-    if((*n==1&&name[0]=='.')||(*n==2&&name[0]=='.'&&name[1]=='.'))return IFS_FS_INVALID;
-    return IFS_FS_OK;
+    if(!path||*path!='/')return IFS_FS_INVALID;
+    unsigned parent=1;
+    const char *p=path+1;
+    for(unsigned depth=0;depth<=FILE_MAX;depth++){
+        char raw[215];unsigned count=0,n=0;
+        while(*p&&*p!='/'){
+            if(count>=sizeof(raw)-1)return IFS_FS_UNSUPPORTED;
+            raw[count++]=*p++;
+        }
+        raw[count]=0;
+        int rc=native_component(raw,out->name,107,&n);if(rc)return rc;
+        if((n==1&&raw[0]=='.')||(n==2&&raw[0]=='.'&&raw[1]=='.'))return IFS_FS_INVALID;
+        int i=lookup_child(m,parent,out->name);
+        if(!*p){out->parent=parent;out->index=i;return IFS_FS_OK;}
+        if(i<0||!m->file[i].hash)return IFS_FS_NOT_FOUND;
+        parent=m->file[i].node;p++;
+    }
+    return IFS_FS_INVALID;
 }
-static int sfs_new(void *handle,const char *path,uint32_t type)
+static int protected_name(const Target *t)
+{return t->parent==1&&equal_name((const uint8_t *)".recycled",t->name);}
+static int below(const Medium *m,unsigned parent,unsigned ancestor)
 {
-    if(type!=IFS_FS_ENTRY_FILE)return IFS_FS_UNSUPPORTED;
-    char name[108];unsigned n;int rc=safe_name(path,name,&n);if(rc)return rc;
-    Sfs2Session *s;rc=pin(handle,1,0,&s);if(rc)return rc;
-    Medium *m=NULL;rc=s->schedule?IFS_FS_BUSY:open_medium(&s->reader.host,0,&m);
-    if(rc)return unpin(s,m,rc);
-    if(equal_name((const uint8_t *)".recycled",name)||lookup_regular(m,name)>=0)
-        return unpin(s,m,IFS_FS_EXISTS);
-    if(m->files==FILE_MAX||m->end+RECORD+n+2>B)return unpin(s,m,IFS_FS_NO_SPACE);
-    Medium *next=duplicate(m);if(!next)return unpin(s,m,IFS_FS_NO_MEMORY);
-    unsigned node=7+m->files;
-    fmt_object(next->blocks[7]+m->end,node,15,0,0,longword(m->blocks[2]+B-24),0,name);
-    index_entry(next->blocks[3],next->blocks[6],node,name);
-    rc=submit(s,m,next);
-    return unpin(s,m,rc);
+    for(unsigned i=0;i<FILE_MAX&&parent!=1;i++){
+        if(parent==ancestor)return 1;
+        int slot=object_index(m,parent);
+        if(slot<0)return 0;
+        parent=m->file[slot].parent;
+    }
+    return 0;
 }
 /* The extent chain follows file offsets, but every BNDC is ordered by
  * physical key. Sort the encoded native records in bounded heap memory. */
@@ -142,7 +151,7 @@ static void sift_extent(uint8_t (*records)[STRIDE],unsigned i,unsigned n)
         exchange_extent(records[i],records[child]);i=child;
     }
 }
-static void pack_tree(Medium *m,unsigned entries)
+static int pack_tree(Medium *m,unsigned entries)
 {
     uint8_t (*records)[STRIDE]=m->scratch.records;
     for(unsigned i=entries/2;i;i--)sift_extent(records,i-1,entries);
@@ -151,7 +160,7 @@ static void pack_tree(Medium *m,unsigned entries)
     }
     uint8_t *root=m->blocks[5];
     fmt_header(root,block_id(5),5);
-    uint32_t bits=UINT32_C(0xfe000000);
+    uint32_t bits=UINT32_C(0xfe000000)|m->directory_bits;
     if(entries<=LEAF_MAX){
         fmt16(root+12,entries);root[14]=1;root[15]=STRIDE;
         memcpy(root+16,records,entries*STRIDE);
@@ -160,9 +169,11 @@ static void pack_tree(Medium *m,unsigned entries)
         fmt16(root+12,count);root[15]=8;
         /* Distribute the remainder across the first leaves to avoid a
          * sparsely populated final node after crossing a split boundary. */
-        unsigned at=0;
+        unsigned at=0,slot=FIRST_LEAF;
         for(unsigned i=0;i<count;i++){
-            unsigned own=FIRST_LEAF+i,n=entries/count+(i<entries%count);
+            while(slot<FMT_BITMAP&&(bits&admin_bit(slot)))slot++;
+            if(slot>=FMT_BITMAP)return IFS_FS_NO_SPACE;
+            unsigned own=slot++,n=entries/count+(i<entries%count);
             uint8_t *leaf=m->blocks[own];
             fmt_header(leaf,block_id(5),own);
             fmt16(leaf+12,n);leaf[14]=1;leaf[15]=STRIDE;
@@ -172,17 +183,18 @@ static void pack_tree(Medium *m,unsigned entries)
             bits|=admin_bit(own);at+=n;
         }
     }
-    fmt32(m->blocks[1]+28,bits);
+    fmt32(m->blocks[1]+28,bits);return IFS_FS_OK;
 }
 static int rebuild_tree(Medium *m,unsigned change,const Span *replacement,unsigned nr,uint64_t size)
 {
     unsigned entries=0;
     for(unsigned i=0;i<m->files;i++){
         const Regular *f=m->file+i;
+        if(f->hash)continue;
         const Span *spans=i==change?replacement:m->runs+f->first;
         unsigned count=i==change?nr:f->number;
         if(count>RUN_MAX-entries)return IFS_FS_NO_SPACE;
-        uint8_t *obj=m->blocks[7]+f->pos;fmt32(obj+12,count?spans[0].key:0);
+        uint8_t *obj=m->blocks[f->container]+f->pos;fmt32(obj+12,count?spans[0].key:0);
         if(i==change){fmt32(obj+16,(uint32_t)(size>>16));fmt16(obj+20,(unsigned)size);}
         for(unsigned j=0;j<count;j++){
             Span r=spans[j];
@@ -193,7 +205,8 @@ static int rebuild_tree(Medium *m,unsigned change,const Span *replacement,unsign
             fmt32(pos+12,r.n);
         }
     }
-    pack_tree(m,entries);fmt32(m->blocks[2]+B-28,m->free);
+    int rc=pack_tree(m,entries);if(rc)return rc;
+    fmt32(m->blocks[2]+B-28,m->free);
     return IFS_FS_OK;
 }
 static int copy_ranges(Medium *m,Medium *next,unsigned file,uint64_t at,
@@ -258,84 +271,147 @@ static int change_file(Sfs2Session *s,Medium *m,unsigned file,uint64_t at,
 }
 static int sfs_write_range(void *handle,const char *path,uint64_t at,const void *src,uint32_t n)
 {
-    char name[108];unsigned length;int rc=safe_name(path,name,&length);if(rc)return rc;
+    int rc;
     if(!src&&n)return IFS_FS_INVALID;
     Sfs2Session *s;rc=pin(handle,1,0,&s);if(rc)return rc;
     const IfsFsHostRuntimeV2 *h=&s->reader.host;
     if(at>h->volume_bytes||n>h->volume_bytes-at)return unpin(s,NULL,IFS_FS_INVALID);
     Medium *m=NULL;rc=s->schedule?IFS_FS_BUSY:open_medium(h,0,&m);
     if(rc)return unpin(s,m,rc);
-    int file=lookup_regular(m,name);
-    if(file<0)rc=IFS_FS_NOT_FOUND;
-    else if(n)rc=change_file(s,m,(unsigned)file,at,src,n,0);
+    Target t;rc=find_path(m,path,&t);
+    if(!rc){
+        if(t.index<0)rc=IFS_FS_NOT_FOUND;
+        else if(m->file[t.index].hash)rc=IFS_FS_INVALID;
+        else if(n)rc=change_file(s,m,(unsigned)t.index,at,src,n,0);
+    }
     return unpin(s,m,rc);
 }
 
-/* Keep the recycled directory and rebuild the compact hash and extent indices
- * together. No modified block is published until commit_sfs validates ownership. */
-static int pack_objects(const Medium *m,Medium *next,unsigned change,const char *to,unsigned n)
+/* Rebuild the native hashes and object containers from a validated
+ * namespace. Directory metadata grows downwards while extent leaves
+ * grow upwards. A directory owns a hash even when its first block is 0. */
+static int directory_block(Medium *m,unsigned *top,unsigned owner,unsigned kind,unsigned *out)
 {
-    uint8_t *hash=next->blocks[3],*nodes=next->blocks[6],*dir=next->blocks[7];
+    if(*top<=FIRST_LEAF)return IFS_FS_NO_SPACE;
+    unsigned block=--*top;
+    m->directory_bits|=admin_bit(block);
+    fmt_header(m->blocks[block],block_id(kind),block);
+    fmt32(m->blocks[block]+12,owner);
+    *out=block;return IFS_FS_OK;
+}
+static int pack_objects(const Medium *m,Medium *next,unsigned changed,const Target *to)
+{
+    unsigned end[FMT_BITMAP]={0},top=FMT_BITMAP;
+    uint8_t *hash=next->blocks[3],*nodes=next->blocks[6];
     fmt_header(hash,block_id(3),3);fmt32(hash+12,1);
     fmt_header(nodes,block_id(6),6);fmt32(nodes+12,1);fmt32(nodes+16,1);fmt32(nodes+20,2);
     for(unsigned i=0;i<4;i++)fmt32(nodes+40+10*i,UINT32_MAX);
-    index_entry(hash,nodes,2,".recycled");
-    unsigned at=24+((RECORD+12)&~1u);memset(dir+at,0,B-at);
-    next->files=0;
-    for(unsigned i=0;i<m->files;i++){
-        const Regular *f=m->file+i;
-        if(i==change&&!to){
-            for(unsigned r=0;r<f->number;r++){
-                Span x=m->runs[f->first+r];
-                for(unsigned j=0;j<x.n;j++)assign(next,x.key+j,1);
-                next->free+=x.n;
-            }
-            continue;
+    index_entry(hash,nodes,2,7,".recycled");
+    end[7]=24+((RECORD+12)&~1u);memset(next->blocks[7]+end[7],0,B-end[7]);
+    next->directory_bits=0;
+    for(unsigned i=0;i<next->files;i++){
+        Regular *dir=next->file+i;
+        if(!dir->hash)continue;
+        int rc=directory_block(next,&top,dir->node,3,&dir->hash);
+        if(rc)return rc;
+        dir->child=0;
+        for(unsigned j=0;j<next->files;j++)if(next->file[j].parent==dir->node){
+            rc=directory_block(next,&top,dir->node,7,&dir->child);
+            if(rc)return rc;
+            end[dir->child]=24;break;
         }
-        const uint8_t *old=m->blocks[7]+f->pos;
-        const char *name=i==change?to:(const char *)old+RECORD;
-        unsigned len=i==change?n:f->name_len;
-        if(at+RECORD+len+2>B)return IFS_FS_NO_SPACE;
-        Regular *out=next->file+next->files;*out=*f;
-        out->pos=at;out->name_len=len;out->node=7+next->files++;
-        memcpy(dir+at,old,RECORD);fmt32(dir+at+4,out->node);
-        memcpy(dir+at+RECORD,name,len);
-        index_entry(hash,nodes,out->node,name);
-        at+=(RECORD+len+3)&~1u;
+    }
+    for(unsigned i=0;i<next->files;i++){
+        Regular *f=next->file+i;
+        unsigned ht=3,container=7;
+        if(f->parent!=1){
+            int k=object_index(next,f->parent);
+            if(k<0||!next->file[k].child)return IFS_FS_CORRUPT;
+            ht=next->file[k].hash;container=next->file[k].child;
+        }
+        int prev=object_index(m,f->node);
+        const uint8_t *old=NULL;
+        if(prev>=0)old=m->blocks[m->file[prev].container]+m->file[prev].pos;
+        const char *name;
+        if(to&&changed==f->node)name=to->name;
+        else if(old)name=(const char *)old+RECORD;
+        else return IFS_FS_CORRUPT;
+        unsigned at=end[container],n=(unsigned)strlen(name);
+        if(at+RECORD+n+2>B)return IFS_FS_NO_SPACE;
+        uint8_t *obj=next->blocks[container]+at;
+        if(old){
+            memcpy(obj,old,RECORD);memcpy(obj+RECORD,name,n+1);
+            if(f->hash){fmt32(obj+12,f->hash);fmt32(obj+16,f->child);}
+        }else fmt_object(obj,f->node,15,f->hash,f->child,longword(m->blocks[2]+B-24),
+                         f->hash?128:0,name);
+        f->pos=at;f->container=container;f->name_len=n;
+        index_entry(next->blocks[ht],nodes,f->node,container,name);
+        end[container]+=(RECORD+n+3)&~1u;
     }
     return rebuild_tree(next,FILE_MAX,NULL,0,0);
 }
-static int edit_file(void *handle,const char *path,const char *to,uint64_t size,unsigned op)
+static int sfs_new(void *handle,const char *path,uint32_t type)
 {
-    char name[108];unsigned n;int rc=safe_name(path,name,&n);if(rc)return rc;
-    char destination[108];
-    if(op==IFS_FS_CORE_RENAME){
-        rc=safe_name(to,destination,&n);if(rc)return rc;
-        to=destination;
-    }
-    Sfs2Session *s;rc=pin(handle,1,0,&s);if(rc)return rc;
+    if(type!=IFS_FS_ENTRY_FILE&&type!=IFS_FS_ENTRY_DIRECTORY)return IFS_FS_UNSUPPORTED;
+    Sfs2Session *s;int rc=pin(handle,1,0,&s);if(rc)return rc;
     Medium *m=NULL;rc=s->schedule?IFS_FS_BUSY:open_medium(&s->reader.host,0,&m);
     if(rc)return unpin(s,m,rc);
-    int index=lookup_regular(m,name);
-    if(index<0)return unpin(s,m,IFS_FS_NOT_FOUND);
-    unsigned i=(unsigned)index;
-    if(op==IFS_FS_CORE_TRUNCATE){
-        if(size>s->reader.host.volume_bytes)return unpin(s,m,IFS_FS_NO_SPACE);
-        rc=size==m->file[i].size?IFS_FS_OK:change_file(s,m,i,size,NULL,0,0);
-        return unpin(s,m,rc);
-    }
-    if(to){
-        int other=lookup_regular(m,to);
-        if(equal_name((const uint8_t *)".recycled",to)||(other>=0&&other!=index))
-            return unpin(s,m,IFS_FS_EXISTS);
-    }
+    Target t;rc=find_path(m,path,&t);if(rc)return unpin(s,m,rc);
+    if(t.index>=0||protected_name(&t))return unpin(s,m,IFS_FS_EXISTS);
+    if(m->files==FILE_MAX)return unpin(s,m,IFS_FS_NO_SPACE);
+    unsigned node=7;
+    while(node<7+FILE_MAX&&object_index(m,node)>=0)node++;
+    if(node>=7+FILE_MAX)return unpin(s,m,IFS_FS_NO_SPACE);
     Medium *next=duplicate(m);if(!next)return unpin(s,m,IFS_FS_NO_MEMORY);
-    rc=pack_objects(m,next,i,to,n);
+    next->file[next->files++]=(Regular){.node=node,.parent=t.parent,.hash=type==IFS_FS_ENTRY_DIRECTORY};
+    rc=pack_objects(m,next,node,&t);
     if(rc)discard_memory(m->host,next);
     else rc=submit(s,m,next);
     return unpin(s,m,rc);
 }
-
+static int edit_file(void *handle,const char *path,const char *to,uint64_t size,unsigned op)
+{
+    Sfs2Session *s;int rc=pin(handle,1,0,&s);if(rc)return rc;
+    Medium *m=NULL;rc=s->schedule?IFS_FS_BUSY:open_medium(&s->reader.host,0,&m);
+    if(rc)return unpin(s,m,rc);
+    Target src,dst;
+    rc=find_path(m,path,&src);if(rc)return unpin(s,m,rc);
+    if(src.index<0)return unpin(s,m,IFS_FS_NOT_FOUND);
+    unsigned i=(unsigned)src.index;
+    const Regular *f=m->file+i;
+    if(op==IFS_FS_CORE_TRUNCATE){
+        if(f->hash)return unpin(s,m,IFS_FS_INVALID);
+        if(size>s->reader.host.volume_bytes)return unpin(s,m,IFS_FS_NO_SPACE);
+        rc=size==f->size?IFS_FS_OK:change_file(s,m,i,size,NULL,0,0);
+        return unpin(s,m,rc);
+    }
+    if(op==IFS_FS_CORE_RENAME){
+        rc=find_path(m,to,&dst);if(rc)return unpin(s,m,rc);
+        if(protected_name(&dst)||(dst.index>=0&&dst.index!=src.index))
+            return unpin(s,m,IFS_FS_EXISTS);
+        if(f->hash&&below(m,dst.parent,f->node))return unpin(s,m,IFS_FS_INVALID);
+    }else if(f->hash){
+        for(unsigned j=0;j<m->files;j++)if(m->file[j].parent==f->node)
+            return unpin(s,m,IFS_FS_BUSY);
+    }
+    Medium *next=duplicate(m);if(!next)return unpin(s,m,IFS_FS_NO_MEMORY);
+    if(op==IFS_FS_CORE_RENAME){
+        next->file[i].parent=dst.parent;
+        rc=pack_objects(m,next,f->node,&dst);
+    }else{
+        for(unsigned j=0;j<f->number;j++){
+            Span x=m->runs[f->first+j];
+            for(unsigned k=0;k<x.n;k++)assign(next,x.key+k,1);
+            next->free+=x.n;
+        }
+        next->files--;
+        for(unsigned j=i;j<next->files;j++)next->file[j]=next->file[j+1];
+        rc=pack_objects(m,next,f->node,NULL);
+    }
+    if(rc)discard_memory(m->host,next);
+    else rc=submit(s,m,next);
+    return unpin(s,m,rc);
+}
 static int remove_regular(void *h,const char *p)
 {return edit_file(h,p,NULL,0,IFS_FS_CORE_REMOVE);}
 static int rename_regular(void *h,const char *p,const char *to)

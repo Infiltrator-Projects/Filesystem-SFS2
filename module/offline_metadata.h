@@ -2,7 +2,7 @@
  * Offline SmartFilesystem update profile. The same directory, hash,
  * object-node, extent and bitmap records are used by the native reader.
  * The first ADMC owns blocks 1..32. Its 25 optional slots can hold
- * extent leaves below the fixed BNDC root without moving file data.
+ * native directory hashes, object containers and BNDC extent leaves.
  */
 enum { B=FMT_BLOCK, DATA_BITS=(B-12)*8, RECORD=27, STRIDE=16,
        LEAF_MAX=(B-16)/STRIDE, FIRST_LEAF=8, LEAVES=FMT_BITMAP-FIRST_LEAF,
@@ -10,11 +10,12 @@ enum { B=FMT_BLOCK, DATA_BITS=(B-12)*8, RECORD=27, STRIDE=16,
        LOG_MAX=MAX_MAPS+FMT_BITMAP+3, TRST=0x54525354,TROK=0x54524f4b,TRFA=0x54524641 };
 typedef struct {unsigned key,n;} Span;
 typedef struct {
-    unsigned node,pos,name_len,first,number;
+    unsigned node,pos,name_len,first,number,parent,container,hash,child;
     uint64_t size;
 } Regular;
 typedef struct {
-    unsigned total,maps,files,end,used,free,interrupted;
+    unsigned total,maps,files,used,free,interrupted;
+    uint32_t directory_bits;
     const IfsFsHostRuntimeV2 *host;
     Regular file[FILE_MAX];
     Span runs[RUN_MAX];
@@ -86,10 +87,17 @@ static unsigned equal_name(const uint8_t *a,const char *b)
     }
     return !*a&&!*b;
 }
-static int lookup_regular(const Medium *m,const char *name)
+static int object_index(const Medium *m,unsigned node)
 {
-    for(unsigned i=0;i<m->files;i++)
-        if(equal_name(m->blocks[7]+m->file[i].pos+RECORD,name))return (int)i;
+    for(unsigned i=0;i<m->files;i++)if(m->file[i].node==node)return (int)i;
+    return -1;
+}
+static int lookup_child(const Medium *m,unsigned parent,const char *name)
+{
+    for(unsigned i=0;i<m->files;i++){
+        const Regular *f=m->file+i;
+        if(f->parent==parent&&equal_name(m->blocks[f->container]+f->pos+RECORD,name))return (int)i;
+    }
     return -1;
 }
 static unsigned block_count(uint64_t size){return (unsigned)((size+B-1)/B);}
@@ -100,7 +108,7 @@ static uint64_t regular_size(const uint8_t *obj)
 /* The first branch has a zero lower bound. Further branches start at
  * their first key. Accept non-consecutive children, but never accept
  * the same admin block twice or consume an unaccounted admin slot. */
-static int collect_extents(Medium *m,unsigned *keys)
+static int collect_extents(Medium *m,unsigned *keys,uint32_t *claimed_bits)
 {
     const uint8_t *root=m->blocks[5];
     const uint32_t used=longword(m->blocks[1]+28);
@@ -132,12 +140,12 @@ static int collect_extents(Medium *m,unsigned *keys)
             *keys+=n;
         }
     }
-    if(owned!=used)return IFS_FS_UNSUPPORTED;
+    *claimed_bits=owned;
     return IFS_FS_OK;
 }
 static int check_chain(Medium *m,Regular *f,unsigned keys)
 {
-    uint32_t k=longword(m->blocks[7]+f->pos+12),prev=f->node|UINT32_C(0x80000000);
+    uint32_t k=longword(m->blocks[f->container]+f->pos+12),prev=f->node|UINT32_C(0x80000000);
     unsigned left=block_count(f->size);
     f->first=m->used;f->number=0;
     while(k){
@@ -158,11 +166,25 @@ static int check_chain(Medium *m,Regular *f,unsigned keys)
     }
     return left?IFS_FS_CORRUPT:IFS_FS_OK;
 }
-static int index_entry(uint8_t *hash,uint8_t *nodes,unsigned id,const char *name)
+static int index_entry(uint8_t *hash,uint8_t *nodes,unsigned id,unsigned container,const char *name)
 {
     unsigned code=fmt_hash(name);
     uint8_t *head=hash+16+4*(code%((B-16)/4)),*slot=nodes+20+10*(id-1);
-    fmt32(slot,7);fmt32(slot+4,longword(head));fmt16(slot+8,code);fmt32(head,id);
+    fmt32(slot,container);fmt32(slot+4,longword(head));fmt16(slot+8,code);fmt32(head,id);
+    return IFS_FS_OK;
+}
+/* A directory hash, object container or extent leaf must have exactly
+ * one owner in the first administration region. Validate indices before
+ * reading blocks or computing the corresponding bit. */
+static int claim_directory(Medium *m,unsigned block,unsigned owner,unsigned kind,uint32_t *bits)
+{
+    if(block<FIRST_LEAF||block>=FMT_BITMAP)return IFS_FS_CORRUPT;
+    uint32_t bit=admin_bit(block);
+    const uint8_t *data=m->blocks[block];
+    if((*bits&bit)||!active_metadata(m,block)||!valid_block(data,block,block_id(kind))||
+       longword(data+12)!=owner)return IFS_FS_CORRUPT;
+    if(kind==7&&(longword(data+16)||longword(data+20)))return IFS_FS_UNSUPPORTED;
+    *bits|=bit;m->directory_bits|=bit;
     return IFS_FS_OK;
 }
 static int census_sfs(Medium *m)
@@ -181,7 +203,8 @@ static int census_sfs(Medium *m)
     /* Additional administration regions need their own ownership walk. */
     for(unsigned i=32;i<B;i++)if(admin[i])return IFS_FS_UNSUPPORTED;
     unsigned keys=0,end=FMT_BITMAP+m->maps,claimed=0;
-    int tree_rc=collect_extents(m,&keys);
+    uint32_t bits=0;
+    int tree_rc=collect_extents(m,&keys,&bits);
     if(tree_rc)return tree_rc;
     memset(m->seen,0,keys);
     for(unsigned j=0;j<keys;j++){
@@ -204,32 +227,63 @@ static int census_sfs(Medium *m)
        longword(root+B-28)!=free_count)return IFS_FS_CORRUPT;
     m->free=free_count;m->files=m->used=0;
     uint8_t hash[B],nodes[B];
-    fmt_header(hash,block_id(3),3);fmt32(hash+12,1);
     fmt_header(nodes,block_id(6),6);fmt32(nodes+12,1);fmt32(nodes+16,1);fmt32(nodes+20,2);
     for(unsigned i=0;i<4;i++)fmt32(nodes+40+10*i,UINT32_MAX);
-    index_entry(hash,nodes,2,".recycled");
-    unsigned at=24+((RECORD+12)&~1u);
-    while(at+RECORD+2<=B&&longword(d+at+4)){
-        if(m->files==FILE_MAX||longword(d+at+4)!=7+m->files||d[at+RECORD-1]||
-           longword(d+at)||longword(d+at+8)!=15)return IFS_FS_UNSUPPORTED;
-        const uint8_t *name=d+at+RECORD;unsigned n=0;
-        while(at+RECORD+n<B&&name[n]){
-            if(n>=107||name[n]<32||(name[n]>126&&name[n]<160)||name[n]==':'||name[n]=='/')return IFS_FS_UNSUPPORTED;
-            n++;
+    m->directory_bits=0;
+    /* Appending discovered children to the same bounded list keeps
+     * enumeration iterative and rejects cycles and duplicate identities. */
+    for(unsigned pass=0;pass<=m->files;pass++){
+        unsigned parent=1,ht=3,container=7,at=24;
+        if(pass){
+            const Regular *dir=m->file+pass-1;
+            if(!dir->hash)continue;
+            parent=dir->node;ht=dir->hash;container=dir->child;
+            int rc=claim_directory(m,ht,parent,3,&bits);if(rc)return rc;
+            if(container){
+                rc=claim_directory(m,container,parent,7,&bits);if(rc)return rc;
+            }
         }
-        if(!n||at+RECORD+n+2>B||name[n+1]||equal_name(name,".recycled")||
-           lookup_regular(m,(const char *)name)>=0)return IFS_FS_CORRUPT;
-        Regular *f=m->file+m->files;
-        *f=(Regular){.node=7+m->files,.pos=at,.size=regular_size(d+at),.name_len=n};
-        if(f->size>(uint64_t)m->total*B)return IFS_FS_CORRUPT;
-        int rc=check_chain(m,f,keys);if(rc)return rc;
-        index_entry(hash,nodes,f->node,(const char *)name);
-        m->files++;at+=(RECORD+n+3)&~1u;
+        fmt_header(hash,block_id(3),ht);fmt32(hash+12,parent);
+        if(!pass){
+            index_entry(hash,nodes,2,7,".recycled");
+            at+=((RECORD+12)&~1u);
+        }
+        if(container){
+            const uint8_t *data=m->blocks[container];
+            while(at+RECORD+2<=B&&longword(data+at+4)){
+                const uint8_t *obj=data+at,*name=obj+RECORD;
+                unsigned node=longword(obj+4),kind=obj[RECORD-1],n=0;
+                if(m->files==FILE_MAX||(kind&&kind!=128)||longword(obj)||
+                   longword(obj+8)!=15||node<7||node>=7+FILE_MAX)return IFS_FS_UNSUPPORTED;
+                if(object_index(m,node)>=0)return IFS_FS_CORRUPT;
+                while(at+RECORD+n<B&&name[n]){
+                    if(n>=107||name[n]<32||(name[n]>126&&name[n]<160)||
+                       name[n]==':'||name[n]=='/')return IFS_FS_UNSUPPORTED;
+                    n++;
+                }
+                if(!n||at+RECORD+n+2>B||name[n+1]||(!pass&&equal_name(name,".recycled"))||
+                   equal_name(name,".")||equal_name(name,"..")||
+                   lookup_child(m,parent,(const char *)name)>=0)return IFS_FS_CORRUPT;
+                Regular *f=m->file+m->files;
+                *f=(Regular){.node=node,.pos=at,.name_len=n,.parent=parent,.container=container};
+                if(kind){
+                    f->hash=longword(obj+12);f->child=longword(obj+16);
+                    if(!f->hash||word(obj+20))return IFS_FS_UNSUPPORTED;
+                }else{
+                    f->size=regular_size(obj);
+                    if(f->size>(uint64_t)m->total*B)return IFS_FS_CORRUPT;
+                    int rc=check_chain(m,f,keys);if(rc)return rc;
+                }
+                index_entry(hash,nodes,node,container,(const char *)name);
+                m->files++;at+=(RECORD+n+3)&~1u;
+            }
+            for(unsigned i=at;i<B;i++)if(data[i])return IFS_FS_UNSUPPORTED;
+        }
+        if(memcmp(hash+12,m->blocks[ht]+12,B-12))return IFS_FS_CORRUPT;
     }
-    for(unsigned i=at;i<B;i++)if(d[i])return IFS_FS_UNSUPPORTED;
-    if(m->used!=keys||memcmp(hash+12,m->blocks[3]+12,B-12)||
-       memcmp(nodes+12,m->blocks[6]+12,B-12))return IFS_FS_CORRUPT;
-    m->end=at;return IFS_FS_OK;
+    if(bits!=longword(admin+28))return IFS_FS_UNSUPPORTED;
+    if(m->used!=keys||memcmp(nodes+12,m->blocks[6]+12,B-12))return IFS_FS_CORRUPT;
+    return IFS_FS_OK;
 }
 static int replay_checked(Medium *m,int apply);
 static int open_medium(const IfsFsHostRuntimeV2 *h,int action,Medium **out)
