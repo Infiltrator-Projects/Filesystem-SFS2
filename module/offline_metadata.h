@@ -1,11 +1,13 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
  * Offline SmartFilesystem update profile. The same directory, hash,
  * object-node, extent and bitmap records are used by the native reader.
- * Intentionally bounded to a single directory and single extent leaf.
+ * The first ADMC owns blocks 1..32. Its 25 optional slots can hold
+ * extent leaves below the fixed BNDC root without moving file data.
  */
 enum { B=FMT_BLOCK, DATA_BITS=(B-12)*8, RECORD=27, STRIDE=16,
-       RUN_MAX=(B-16)/STRIDE, FILE_MAX=120, MAX_MAPS=129,
-       LOG_MAX=MAX_MAPS+10, TRST=0x54525354,TROK=0x54524f4b,TRFA=0x54524641 };
+       LEAF_MAX=(B-16)/STRIDE, FIRST_LEAF=8, LEAVES=FMT_BITMAP-FIRST_LEAF,
+       RUN_MAX=LEAF_MAX*LEAVES, FILE_MAX=120, MAX_MAPS=129,
+       LOG_MAX=MAX_MAPS+FMT_BITMAP+3, TRST=0x54525354,TROK=0x54524f4b,TRFA=0x54524641 };
 typedef struct {unsigned key,n;} Span;
 typedef struct {
     unsigned node,pos,name_len,first,number;
@@ -16,7 +18,11 @@ typedef struct {
     const IfsFsHostRuntimeV2 *host;
     Regular file[FILE_MAX];
     Span runs[RUN_MAX];
-    uint8_t blocks[][B]; /* 0..7, then bitmap blocks */
+    /* All block indices are physical. The scratch space changes hands
+     * only after the entire original extent graph has been validated. */
+    union { uint8_t records[RUN_MAX][STRIDE]; Span pending[RUN_MAX]; } scratch;
+    uint8_t seen[RUN_MAX];
+    uint8_t blocks[][B];
 } Medium;
 static unsigned word(const uint8_t *p){return (unsigned)p[0]*256u+p[1];}
 static uint32_t longword(const uint8_t *p){return ((uint32_t)word(p)<<16)|word(p+2);}
@@ -24,9 +30,13 @@ static uint32_t block_id(unsigned i)
 {
     static const uint32_t ids[]={IFS_SFS2_ROOT_ID,0x41444d43u,0x4f424a43u,0x48544142u,
                                 TROK,0x424e4443u,0x4e444320u,0x4f424a43u};
-    return i<8?ids[i]:0x42544d50u;
+    return i<FIRST_LEAF?ids[i]:i<FMT_BITMAP?ids[5]:0x42544d50u;
 }
-static unsigned physical_id(unsigned i){return i<8?i:FMT_BITMAP+i-8;}
+static uint32_t admin_bit(unsigned n){return UINT32_C(1)<<(32u-n);}
+static int active_metadata(const Medium *m,unsigned n)
+{
+    return n<FIRST_LEAF||n>=FMT_BITMAP||(longword(m->blocks[1]+28)&admin_bit(n));
+}
 static int valid_block(const uint8_t *p,unsigned i,uint32_t id)
 {return longword(p)==id&&longword(p+8)==i&&longword(p+4)==ifs_sfs2_calculate_block_checksum(p,B);}
 static void sum_block(uint8_t *p){fmt32(p+4,ifs_sfs2_calculate_block_checksum(p,B));}
@@ -51,10 +61,10 @@ static int write_checked(const Medium *m,unsigned number,const uint8_t *data)
 static int barrier(const Medium *m)
 {return m->host->flush(m->host->context)?IFS_FS_IO_ERROR:IFS_FS_OK;}
 static int available(const Medium *m,unsigned n)
-{return (m->blocks[8+n/DATA_BITS][12+(n%DATA_BITS)/8]&(128u>>(n%8)))!=0;}
+{return (m->blocks[FMT_BITMAP+n/DATA_BITS][12+(n%DATA_BITS)/8]&(128u>>(n%8)))!=0;}
 static void assign(Medium *m,unsigned n,int available_now)
 {
-    uint8_t *p=m->blocks[8+n/DATA_BITS]+12+(n%DATA_BITS)/8,mask=(uint8_t)(128u>>(n%8));
+    uint8_t *p=m->blocks[FMT_BITMAP+n/DATA_BITS]+12+(n%DATA_BITS)/8,mask=(uint8_t)(128u>>(n%8));
     if(available_now)*p|=mask;else *p&=(uint8_t)~mask;
 }
 static int contains_run(const Medium *m,unsigned start,unsigned n)
@@ -87,17 +97,60 @@ static unsigned span_length(const uint8_t *entry)
 {return longword(entry+12);}
 static uint64_t regular_size(const uint8_t *obj)
 {return ifs_sfs2_decode_file_size(longword(obj+16),word(obj+20));}
-static int check_chain(Medium *m,Regular *f,uint8_t *seen)
+/* The first branch has a zero lower bound. Further branches start at
+ * their first key. Accept non-consecutive children, but never accept
+ * the same admin block twice or consume an unaccounted admin slot. */
+static int collect_extents(Medium *m,unsigned *keys)
 {
-    const uint8_t *leaf=m->blocks[5];unsigned keys=word(leaf+12);
+    const uint8_t *root=m->blocks[5];
+    const uint32_t used=longword(m->blocks[1]+28);
+    uint32_t owned=UINT32_C(0xfe000000);
+    *keys=0;
+    if(root[14]==1){
+        unsigned n=word(root+12);
+        if(root[15]!=STRIDE||n>LEAF_MAX)return IFS_FS_CORRUPT;
+        memcpy(m->scratch.records,root+16,n*STRIDE);
+        *keys=n;
+    }else{
+        unsigned count=word(root+12);
+        if(root[14]||root[15]!=8||!count)return IFS_FS_CORRUPT;
+        if(count>LEAVES)return IFS_FS_UNSUPPORTED;
+        for(unsigned i=0;i<count;i++){
+            const uint8_t *pair=root+16+i*8;
+            unsigned child=longword(pair+4);
+            if(child<FIRST_LEAF||child>=FMT_BITMAP)return IFS_FS_UNSUPPORTED;
+            uint32_t bit=admin_bit(child);
+            if((owned&bit)||!(used&bit))return IFS_FS_CORRUPT;
+            owned|=bit;
+            const uint8_t *leaf=m->blocks[child];
+            if(!valid_block(leaf,child,block_id(5)))return IFS_FS_CORRUPT;
+            if(!leaf[14])return IFS_FS_UNSUPPORTED;
+            unsigned n=word(leaf+12);
+            if(leaf[14]!=1||leaf[15]!=STRIDE||!n||n>LEAF_MAX||
+               longword(pair)!=(i?longword(leaf+16):0u))return IFS_FS_CORRUPT;
+            memcpy(m->scratch.records+*keys,leaf+16,n*STRIDE);
+            *keys+=n;
+        }
+    }
+    if(owned!=used)return IFS_FS_UNSUPPORTED;
+    return IFS_FS_OK;
+}
+static int check_chain(Medium *m,Regular *f,unsigned keys)
+{
     uint32_t k=longword(m->blocks[7]+f->pos+12),prev=f->node|UINT32_C(0x80000000);
     unsigned left=block_count(f->size);
     f->first=m->used;f->number=0;
     while(k){
-        unsigned j=0;
-        while(j<keys&&longword(leaf+16+j*STRIDE)!=k)j++;
-        if(j==keys||seen[j])return IFS_FS_CORRUPT;
-        seen[j]=1;const uint8_t *item=leaf+16+j*STRIDE;
+        unsigned j=0,hi=keys;
+        while(j<hi){
+            unsigned mid=j+(hi-j)/2;
+            if(longword(m->scratch.records[mid])<k)j=mid+1;
+            else hi=mid;
+        }
+        if(j==keys||m->seen[j])return IFS_FS_CORRUPT;
+        const uint8_t *item=m->scratch.records[j];
+        if(longword(item)!=k)return IFS_FS_CORRUPT;
+        m->seen[j]=1;
         unsigned blocks=span_length(item);
         if(!blocks||blocks>left||longword(item+8)!=prev)return IFS_FS_CORRUPT;
         m->runs[m->used++]=(Span){k,blocks};f->number++;
@@ -114,28 +167,32 @@ static int index_entry(uint8_t *hash,uint8_t *nodes,unsigned id,const char *name
 }
 static int census_sfs(Medium *m)
 {
-    for(unsigned i=0;i<m->maps+8;i++){
-        if(i==4)continue;
-        if(!valid_block(m->blocks[i],physical_id(i),block_id(i)))return IFS_FS_CORRUPT;
+    for(unsigned i=0;i<m->maps+FMT_BITMAP;i++){
+        if(i==4||(i>=FIRST_LEAF&&i<FMT_BITMAP))continue;
+        if(!valid_block(m->blocks[i],i,block_id(i)))return IFS_FS_CORRUPT;
     }
-    const uint8_t *root=m->blocks[2],*admin=m->blocks[1],*d=m->blocks[7],*leaf=m->blocks[5];
+    const uint8_t *root=m->blocks[2],*admin=m->blocks[1],*d=m->blocks[7];
     if(longword(admin+12)||longword(admin+16)||admin[20]!=32||longword(admin+24)!=1||
-       longword(admin+28)!=0xfe000000u||longword(root+12)||longword(root+16)||longword(root+20)||
+       admin[21]||admin[22]||admin[23]||longword(root+12)||longword(root+16)||longword(root+20)||
        longword(root+28)!=1||longword(root+36)!=3||longword(root+40)!=7||root[24+RECORD-1]!=128||
        longword(d+12)!=1||longword(d+16)||longword(d+20)||longword(d+28)!=2||
        longword(d+36)||longword(d+40)||d[24+RECORD-1]!=135||
-       memcmp(d+24+RECORD,".recycled",sizeof(".recycled"))||d[24+RECORD+10]||leaf[14]!=1||leaf[15]!=STRIDE||
-       word(leaf+12)>RUN_MAX)return IFS_FS_UNSUPPORTED;
-    unsigned keys=word(leaf+12),end=FMT_BITMAP+m->maps,claimed=0;
+       memcmp(d+24+RECORD,".recycled",sizeof(".recycled"))||d[24+RECORD+10])return IFS_FS_UNSUPPORTED;
+    /* Additional administration regions need their own ownership walk. */
+    for(unsigned i=32;i<B;i++)if(admin[i])return IFS_FS_UNSUPPORTED;
+    unsigned keys=0,end=FMT_BITMAP+m->maps,claimed=0;
+    int tree_rc=collect_extents(m,&keys);
+    if(tree_rc)return tree_rc;
+    memset(m->seen,0,keys);
     for(unsigned j=0;j<keys;j++){
-        const uint8_t *x=leaf+16+j*STRIDE;unsigned k=longword(x),n=span_length(x);
+        const uint8_t *x=m->scratch.records[j];unsigned k=longword(x),n=span_length(x);
         if(k<end||!contains_run(m,k,n))return IFS_FS_CORRUPT;
         for(unsigned q=0;q<n;q++)if(available(m,k+q))return IFS_FS_CORRUPT;
         end=k+n;claimed+=n;
     }
     unsigned free_count=0;
     for(unsigned group=0;group<m->maps;group++){
-        const uint8_t *map=m->blocks[8+group];
+        const uint8_t *map=m->blocks[FMT_BITMAP+group];
         for(unsigned j=12;j<B;j++){
             unsigned value=map[j];
             for(;value;value&=value-1)free_count++;
@@ -146,7 +203,7 @@ static int census_sfs(Medium *m)
     if(free_count+claimed!=m->total-1-FMT_BITMAP-m->maps||
        longword(root+B-28)!=free_count)return IFS_FS_CORRUPT;
     m->free=free_count;m->files=m->used=0;
-    uint8_t hash[B],nodes[B],seen[RUN_MAX]={0};
+    uint8_t hash[B],nodes[B];
     fmt_header(hash,block_id(3),3);fmt32(hash+12,1);
     fmt_header(nodes,block_id(6),6);fmt32(nodes+12,1);fmt32(nodes+16,1);fmt32(nodes+20,2);
     for(unsigned i=0;i<4;i++)fmt32(nodes+40+10*i,UINT32_MAX);
@@ -165,7 +222,7 @@ static int census_sfs(Medium *m)
         Regular *f=m->file+m->files;
         *f=(Regular){.node=7+m->files,.pos=at,.size=regular_size(d+at),.name_len=n};
         if(f->size>(uint64_t)m->total*B)return IFS_FS_CORRUPT;
-        int rc=check_chain(m,f,seen);if(rc)return rc;
+        int rc=check_chain(m,f,keys);if(rc)return rc;
         index_entry(hash,nodes,f->node,(const char *)name);
         m->files++;at+=(RECORD+n+3)&~1u;
     }
@@ -182,11 +239,11 @@ static int open_medium(const IfsFsHostRuntimeV2 *h,int action,Medium **out)
        h->volume_bytes>(UINT64_C(16)<<30)||h->logical_sector_bytes>B)return IFS_FS_ACCESS;
     unsigned total=(unsigned)(h->volume_bytes/B),maps=(total+DATA_BITS-1)/DATA_BITS;
     if(maps>MAX_MAPS)return IFS_FS_UNSUPPORTED;
-    Medium *m=h->allocate(h->context,sizeof(*m)+(8+maps)*B);
+    Medium *m=h->allocate(h->context,sizeof(*m)+(FMT_BITMAP+maps)*B);
     if(!m)return IFS_FS_NO_MEMORY;
     m->host=h;m->maps=maps;m->total=total;m->interrupted=0;
     int rc=IFS_FS_OK;
-    for(unsigned i=0;i<8+maps&&!rc;i++)rc=read_block_at(m,physical_id(i),m->blocks[i]);
+    for(unsigned i=0;i<FMT_BITMAP+maps&&!rc;i++)rc=read_block_at(m,i,m->blocks[i]);
     uint8_t backup[B],*r=m->blocks[0];
     if(!rc)rc=read_block_at(m,total-1,backup);
     if(!rc&&(!valid_block(r,0,IFS_SFS2_ROOT_ID)||!valid_block(backup,total-1,IFS_SFS2_ROOT_ID)||

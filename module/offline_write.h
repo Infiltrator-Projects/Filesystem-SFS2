@@ -67,7 +67,7 @@ static int unpin(Sfs2Session *s,Medium *m,int rc)
 }
 static Medium *duplicate(const Medium *m)
 {
-    size_t bytes=sizeof(*m)+(8+m->maps)*B;
+    size_t bytes=sizeof(*m)+(FMT_BITMAP+m->maps)*B;
     Medium *q=m->host->allocate(m->host->context,bytes);
     if(q)memcpy(q,m,bytes);
     return q;
@@ -75,7 +75,7 @@ static Medium *duplicate(const Medium *m)
 static int submit(Sfs2Session *s,Medium *m,Medium *next)
 {
     int rc=commit_sfs(next,m);
-    if(!rc)memcpy(m,next,sizeof(*m)+(8+m->maps)*B);
+    if(!rc)memcpy(m,next,sizeof(*m)+(FMT_BITMAP+m->maps)*B);
     else if(rc==IFS_FS_IO_ERROR)s->dirty=1;
     discard_memory(m->host,next);return rc;
 }
@@ -126,9 +126,56 @@ static int sfs_new(void *handle,const char *path,uint32_t type)
     rc=submit(s,m,next);
     return unpin(s,m,rc);
 }
-static int rebuild_leaf(Medium *m,unsigned change,const Span *replacement,unsigned nr,uint64_t size)
+/* The extent chain follows file offsets, but every BNDC is ordered by
+ * physical key. Sort the encoded native records in bounded heap memory. */
+static void exchange_extent(uint8_t *a,uint8_t *b)
 {
-    uint8_t *leaf=m->blocks[5];fmt_header(leaf,block_id(5),5);leaf[14]=1;leaf[15]=STRIDE;
+    uint8_t tmp[STRIDE];
+    memcpy(tmp,a,STRIDE);memcpy(a,b,STRIDE);memcpy(b,tmp,STRIDE);
+}
+static void sift_extent(uint8_t (*records)[STRIDE],unsigned i,unsigned n)
+{
+    while(i<n/2){
+        unsigned child=2*i+1;
+        if(child+1<n&&longword(records[child])<longword(records[child+1]))child++;
+        if(longword(records[i])>=longword(records[child]))break;
+        exchange_extent(records[i],records[child]);i=child;
+    }
+}
+static void pack_tree(Medium *m,unsigned entries)
+{
+    uint8_t (*records)[STRIDE]=m->scratch.records;
+    for(unsigned i=entries/2;i;i--)sift_extent(records,i-1,entries);
+    for(unsigned i=entries;i>1;i--){
+        exchange_extent(records[0],records[i-1]);sift_extent(records,0,i-1);
+    }
+    uint8_t *root=m->blocks[5];
+    fmt_header(root,block_id(5),5);
+    uint32_t bits=UINT32_C(0xfe000000);
+    if(entries<=LEAF_MAX){
+        fmt16(root+12,entries);root[14]=1;root[15]=STRIDE;
+        memcpy(root+16,records,entries*STRIDE);
+    }else{
+        unsigned count=(entries+LEAF_MAX-1)/LEAF_MAX;
+        fmt16(root+12,count);root[15]=8;
+        /* Distribute the remainder across the first leaves to avoid a
+         * sparsely populated final node after crossing a split boundary. */
+        unsigned at=0;
+        for(unsigned i=0;i<count;i++){
+            unsigned own=FIRST_LEAF+i,n=entries/count+(i<entries%count);
+            uint8_t *leaf=m->blocks[own];
+            fmt_header(leaf,block_id(5),own);
+            fmt16(leaf+12,n);leaf[14]=1;leaf[15]=STRIDE;
+            memcpy(leaf+16,records+at,n*STRIDE);
+            fmt32(root+16+8*i,i?longword(leaf+16):0u);
+            fmt32(root+20+8*i,own);
+            bits|=admin_bit(own);at+=n;
+        }
+    }
+    fmt32(m->blocks[1]+28,bits);
+}
+static int rebuild_tree(Medium *m,unsigned change,const Span *replacement,unsigned nr,uint64_t size)
+{
     unsigned entries=0;
     for(unsigned i=0;i<m->files;i++){
         const Regular *f=m->file+i;
@@ -138,19 +185,15 @@ static int rebuild_leaf(Medium *m,unsigned change,const Span *replacement,unsign
         uint8_t *obj=m->blocks[7]+f->pos;fmt32(obj+12,count?spans[0].key:0);
         if(i==change){fmt32(obj+16,(uint32_t)(size>>16));fmt16(obj+20,(unsigned)size);}
         for(unsigned j=0;j<count;j++){
-            Span r=spans[j];unsigned at=entries;
+            Span r=spans[j];
             if(STRIDE==14&&r.n>65535)return IFS_FS_UNSUPPORTED;
-            while(at&&longword(leaf+16+(at-1)*STRIDE)>r.key){
-                memcpy(leaf+16+at*STRIDE,leaf+16+(at-1)*STRIDE,STRIDE);at--;
-            }
-            uint8_t *pos=leaf+16+at*STRIDE;
+            uint8_t *pos=m->scratch.records[entries++];
             fmt32(pos,r.key);fmt32(pos+4,j+1<count?spans[j+1].key:0);
             fmt32(pos+8,j?spans[j-1].key:f->node|UINT32_C(0x80000000));
             fmt32(pos+12,r.n);
-            entries++;
         }
     }
-    fmt16(leaf+12,entries);fmt32(m->blocks[2]+B-28,m->free);
+    pack_tree(m,entries);fmt32(m->blocks[2]+B-28,m->free);
     return IFS_FS_OK;
 }
 static int copy_ranges(Medium *m,Medium *next,unsigned file,uint64_t at,
@@ -161,7 +204,7 @@ static int copy_ranges(Medium *m,Medium *next,unsigned file,uint64_t at,
     unsigned count=block_count(size),old=block_count(f->size);
     if(count>old&&count-old>m->free)return IFS_FS_NO_SPACE;
     unsigned run=0,offset=0,search=FMT_BITMAP+m->maps,nr=0;
-    Span replacement[RUN_MAX];uint8_t buffer[B];
+    Span *replacement=m->scratch.pending;uint8_t buffer[B];
     for(unsigned i=0;i<count;i++){
         if(cancelled_update(m))return IFS_FS_BUSY;
         unsigned block=0;
@@ -203,7 +246,7 @@ static int copy_ranges(Medium *m,Medium *next,unsigned file,uint64_t at,
         for(unsigned j=offset;j<x.n;j++)assign(next,x.key+j,1);
     }
     next->free=next->free+old-count;
-    return rebuild_leaf(next,file,replacement,nr,size);
+    return rebuild_tree(next,file,replacement,nr,size);
 }
 static int change_file(Sfs2Session *s,Medium *m,unsigned file,uint64_t at,
                        const void *src,unsigned bytes,unsigned dest)
@@ -260,7 +303,7 @@ static int pack_objects(const Medium *m,Medium *next,unsigned change,const char 
         index_entry(hash,nodes,out->node,name);
         at+=(RECORD+len+3)&~1u;
     }
-    return rebuild_leaf(next,FILE_MAX,NULL,0,0);
+    return rebuild_tree(next,FILE_MAX,NULL,0,0);
 }
 static int edit_file(void *handle,const char *path,const char *to,uint64_t size,unsigned op)
 {

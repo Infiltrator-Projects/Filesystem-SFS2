@@ -5,7 +5,7 @@
  * The log lives in blocks free in both the old and proposed bitmaps. */
 enum { CHUNK=256, DATA_BYTES=B-16, LITERAL_BYTES=B+B/CHUNK, OP_BYTES=LITERAL_BYTES+8 };
 static int mutable_index(unsigned i)
-{return i>=2&&i!=4;}
+{return i>=1&&i!=4;}
 static int write_marker(Medium *m,unsigned first)
 {
     uint8_t p[B];fmt_header(p,first?TRFA:TROK,4);fmt32(p+12,first);sum_block(p);
@@ -15,15 +15,15 @@ static int write_marker(Medium *m,unsigned first)
 }
 static int apply_blocks(Medium *m,const uint8_t *targets)
 {
-    for(unsigned i=2;i<8+m->maps;i++)if(targets[i]){
-        int rc=write_checked(m,physical_id(i),m->blocks[i]);if(rc)return rc;
+    for(unsigned i=1;i<FMT_BITMAP+m->maps;i++)if(targets[i]){
+        int rc=write_checked(m,i,m->blocks[i]);if(rc)return rc;
     }
     int rc=barrier(m);return rc?rc:write_marker(m,0);
 }
 static int replay_checked(Medium *m,int apply)
 {
     unsigned disk[LOG_MAX],n=0,k=longword(m->blocks[4]+12);
-    uint8_t targets[8+MAX_MAPS]={0},raw[B];
+    uint8_t targets[FMT_BITMAP+MAX_MAPS]={0},raw[B];
     uint8_t *stream=m->host->allocate(m->host->context,LOG_MAX*DATA_BYTES);
     if(!stream)return IFS_FS_NO_MEMORY;
     int rc=IFS_FS_CORRUPT;
@@ -42,9 +42,9 @@ static int replay_checked(Medium *m,int apply)
         uint8_t *s=stream+at;
         if(limit-at<OP_BYTES||word(s)!=LITERAL_BYTES||s[6]!=1||s[OP_BYTES-1])goto done;
         unsigned number=longword(s+2);
-        if(number<=prior||number>=FMT_BITMAP+m->maps||(number>=8&&number<FMT_BITMAP))goto done;
+        if(number<=prior||number>=FMT_BITMAP+m->maps)goto done;
         prior=number;
-        unsigned i=number<8?number:8+number-FMT_BITMAP;
+        unsigned i=number;
         if(!mutable_index(i)||targets[i])goto done;
         targets[i]=1;s+=7;
         for(unsigned j=0;j<B;j+=CHUNK){
@@ -57,14 +57,18 @@ static int replay_checked(Medium *m,int apply)
     while(at<limit)if(stream[at++])goto done;
     rc=census_sfs(m);if(rc)goto done;
     for(unsigned i=0;i<n;i++)if(!available(m,disk[i])){rc=IFS_FS_CORRUPT;goto done;}
+    /* Never replay a write into a spare admin slot. Only the completely
+     * reconstructed graph can tell which children belong to the tree. */
+    for(unsigned i=FIRST_LEAF;i<FMT_BITMAP;i++)
+        if(targets[i]&&!active_metadata(m,i)){rc=IFS_FS_CORRUPT;goto done;}
     if(apply)rc=apply_blocks(m,targets);
 done:
     discard_memory(m->host,stream);return rc;
 }
 static int commit_sfs(Medium *m,const Medium *prior)
 {
-    uint8_t targets[8+MAX_MAPS]={0},raw[B];unsigned ops=0;
-    for(unsigned i=2;i<8+m->maps;i++)if(mutable_index(i)){
+    uint8_t targets[FMT_BITMAP+MAX_MAPS]={0},raw[B];unsigned ops=0;
+    for(unsigned i=1;i<FMT_BITMAP+m->maps;i++)if(mutable_index(i)&&active_metadata(m,i)){
         sum_block(m->blocks[i]);
         if(memcmp(m->blocks[i],prior->blocks[i],B)){targets[i]=1;ops++;}
     }
@@ -81,8 +85,8 @@ static int commit_sfs(Medium *m,const Medium *prior)
     if(!stream)return IFS_FS_NO_MEMORY;
     memset(stream,0,n*DATA_BYTES);
     uint8_t *s=stream;
-    for(unsigned i=2;i<8+m->maps;i++)if(targets[i]){
-        fmt16(s,LITERAL_BYTES);fmt32(s+2,physical_id(i));s[6]=1;s+=7;
+    for(unsigned i=1;i<FMT_BITMAP+m->maps;i++)if(targets[i]){
+        fmt16(s,LITERAL_BYTES);fmt32(s+2,i);s[6]=1;s+=7;
         for(unsigned j=0;j<B;j+=CHUNK){*s++=255;memcpy(s,m->blocks[i]+j,CHUNK);s+=CHUNK;}
         s++;
     }

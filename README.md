@@ -23,7 +23,7 @@ Native SFS2 allocation roots and redundant geometry must agree; reject inconsist
 
 ## 3. Common V2 implementation and capabilities
 
-The same self-contained SFS2.so handles hosted and Boot access. The offline writer accepts the 4096-byte formatter profile with both root copies, a single extent leaf, one object-node leaf and the root directory containing the native recycled directory and ordinary files. It uses 16-byte extent records and a 48-bit file length. It supports creation, range writes, ownership checks, file extent maps, allocation paging, relocation with optional free growth gaps and explicit recovery. Other layouts retain their existing reader support.
+The same self-contained SFS2.so handles hosted and Boot access. The offline writer accepts the 4096-byte formatter profile with both root copies, a leaf or two-level extent tree, one object-node leaf and the root directory containing the native recycled directory and ordinary files. It uses 16-byte extent records and a 48-bit file length. It supports creation, range writes, ownership checks, file extent maps, allocation paging, relocation with optional free growth gaps and explicit recovery. Other layouts retain their existing reader support.
 
 ## 4. Integrity, mutation, allocation and recovery
 
@@ -53,3 +53,18 @@ The original-format reference and historical migration notes describe different 
 The [engineering reference](docs/SFS2-TECHNICAL-REFERENCE.md) adds field-level original-format guidance. The PDF and editable reference contain one integrated manual.
 
 The offline writer supports regular-file rename, truncate and removal within the supported update profile. Release qualification exercises these operations on both installed builds with 512-byte and 4096-byte logical sectors.
+
+## Extent tree updates
+
+The writer uses the first native administration area. A full root leaf
+splits into balanced leaves under the existing BNDC root. The first
+branch starts at key zero. Each subsequent branch starts at its first
+physical extent. The 16-byte records preserve the file's logical chain.
+The administration bitmap, extent nodes, objects and changed allocation
+maps share one transaction. After consolidation, an extent tree that fits
+in the root releases its child slots back to the administration area.
+
+The writer handles up to 25 child leaves (6,375 extent records).
+Further administration areas, deeper extent trees and arbitrary directory
+updates remain outside this write profile. Recovery checks the reconstructed
+ownership graph before writing any replayed block.

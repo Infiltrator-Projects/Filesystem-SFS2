@@ -171,6 +171,65 @@ int main(int argc,char **argv)
     CHECK(core->mount(&ro,&mount,&info)==0);
     CHECK(vol->label(mount,label,sizeof(label),&label_bytes)==0&&label_bytes==5u);
     CHECK(!strcmp(label,"Caf\xc3\xa9")&&core->unmount(mount)==0);
+    /* Alternate the ownership of consecutive blocks. The write which
+     * first exceeds one BNDC leaf fails after TRFA is made durable. */
+    {
+        enum { STRIDE=16, CAPACITY=(4096-16)/STRIDE };
+        static const char *const names[]={"/ALPHA","/BETA"};
+        unsigned char record[4096],observed[4096],header[32];
+        CHECK(vol->format(&h,variant,"Tree",0)==IFS_FS_OK);
+        CHECK(core->mount(&h,&mount,&info)==IFS_FS_OK);
+        CHECK(!core->create(mount,names[0],IFS_FS_ENTRY_FILE));
+        CHECK(!core->create(mount,names[1],IFS_FS_ENTRY_FILE));
+        for(unsigned i=0;i<=2*CAPACITY;i++){
+            for(unsigned j=0;j<sizeof record;j++)record[j]=(unsigned char)(i*59u+j+(i>>8));
+            if(i==CAPACITY){m.flushes=0;m.cut=3;}
+            int rc=core->write(mount,names[i%2],(uint64_t)(i/2)*4096,record,sizeof record);
+            if(i!=CAPACITY){CHECK(rc==IFS_FS_OK);continue;}
+            CHECK(rc==IFS_FS_IO_ERROR&&m.flushes==3);m.cut=0;
+            CHECK(!core->unmount(mount));
+            CHECK(core->mount(&ro,&mount,&info)!=IFS_FS_OK&&!mount);
+            CHECK(!core->mount(&h,&mount,&info));
+            CHECK(!d->recover(mount,0,&changed)&&changed==1);
+            CHECK(!d->recover(mount,0,&changed)&&!changed);
+            CHECK(!vol->check(mount,0,&changed)&&!changed);
+        }
+        CHECK(!core->unmount(mount));
+        CHECK(pread(m.fd,header,32,5*4096)==32);
+        CHECK(!memcmp(header,"BNDC",4)&&header[12]==0&&header[13]==3&&header[14]==0&&header[15]==8);
+        CHECK(!memcmp(header+16,"\0\0\0\0\0\0\0\10",8));
+        CHECK(pread(m.fd,header,32,4096)==32&&header[28]==0xff&&header[29]==0xc0);
+        /* A corrupt middle child must stop updates before any writes. */
+        const off_t bad_byte=9*4096+57;
+        unsigned char saved;
+        CHECK(pread(m.fd,&saved,1,bad_byte)==1);
+        unsigned char bad=(unsigned char)(saved^128u);
+        CHECK(pwrite(m.fd,&bad,1,bad_byte)==1);
+        before=m.writes;
+        CHECK(core->mount(&h,&mount,&info)==IFS_FS_CORRUPT&&!mount&&before==m.writes);
+        CHECK(pwrite(m.fd,&saved,1,bad_byte)==1);
+        for(unsigned pass=0;pass<2;pass++){
+            CHECK(!core->mount(&ro,&mount,&info));
+            CHECK(!vol->check(mount,0,&changed)&&!changed);
+            for(unsigned i=0;i<=2*CAPACITY;i++){
+                CHECK(!core->read(mount,names[i%2],(uint64_t)(i/2)*4096,observed,sizeof observed));
+                for(unsigned j=0;j<sizeof observed;j++)CHECK(observed[j]==(unsigned char)(i*59u+j+(i>>8)));
+            }
+            CHECK(!core->unmount(mount));
+            if(!pass){
+                CHECK(!core->mount(&h,&mount,&info));
+                plan=NULL;
+                CHECK(!d->plan(mount,"/",10,&plan)&&plan);
+                CHECK(!d->execute(mount,plan,&changed)&&changed==(uint64_t)(2*CAPACITY+1)*4096);
+                CHECK(!d->verify(mount,plan));d->release_plan(mount,plan);
+                CHECK(!core->unmount(mount));
+                CHECK(pread(m.fd,header,32,5*4096)==32);
+                CHECK(header[12]==0&&header[13]==2&&header[14]==1&&header[15]==STRIDE);
+                CHECK(pread(m.fd,header,32,4096)==32&&header[28]==0xfe&&!header[29]&&!header[30]&&!header[31]);
+            }
+        }
+        puts("BNDC split, replay, three leaves, relocation and collapse PASS");
+    }
     puts("SFS2 format, allocation, recycled directory and root copies PASS");
     result=0;
 done:

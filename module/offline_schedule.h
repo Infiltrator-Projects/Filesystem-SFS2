@@ -1,12 +1,22 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
+/* A 16-bit SFS extent length can describe only part of a contiguous
+ * large file. Verify the physical range independently of record count. */
+static int contiguous_range(const Medium *m,const Regular *f,unsigned start,unsigned count)
+{
+    for(unsigned i=0;i<f->number;i++){
+        Span r=m->runs[f->first+i];
+        if(r.key!=start||r.n>count)return 0;
+        count-=r.n;start+=r.n;
+    }
+    return count==0;
+}
 static int plan_item(Medium *m,unsigned file,unsigned policy,Schedule *p)
 {
     const Regular *f=m->file+file;
     if(!f->number)return IFS_FS_OK;
     unsigned count=block_count(f->size),gap=policy?(count+9)/10:0;
-    if(STRIDE==14&&count>65535)return IFS_FS_UNSUPPORTED;
     unsigned start=m->runs[f->first].key;
-    int moving=f->number!=1||!all_free(m,start+count,gap);
+    int moving=!contiguous_range(m,f,start,count)||!all_free(m,start+count,gap);
     if(moving){
         unsigned run=0;start=0;
         for(unsigned b=FMT_BITMAP+m->maps;b<m->total-1;b++){
@@ -66,7 +76,7 @@ static int sfs_run(void *handle,void *token,uint64_t *moved)
             p->done++;
         }
         Regular *f=m->file+file;
-        if(f->number!=1||m->runs[f->first].key!=x->start||
+        if(!contiguous_range(m,f,x->start,x->blocks)||
            !all_free(m,x->start+x->blocks,x->gap)){rc=IFS_FS_CORRUPT;break;}
     }
     return unpin(s,m,rc);
