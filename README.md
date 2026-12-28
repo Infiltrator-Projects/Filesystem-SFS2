@@ -29,7 +29,7 @@ The same self-contained SFS2.so handles hosted and Boot access. The offline writ
 
 The driver requires exclusive durable storage. It copies changed data to disjoint blocks and reads it back before publishing a native SFS transaction. It writes literal longword runs to TRST blocks that are free in both allocation maps. It flushes the transaction before publishing TRFA, applies the metadata and flushes it before restoring TROK. Recovery accepts only the bounded complete-block encoding. It reconciles directory entries, object ownership, hash chains, allocation and free counts before applying any changes. A damaged or unrecognised transaction is refused.
 
-New names are restricted to printable ASCII. The writer does not support arbitrary existing directory trees, links, deletion, multi-level extent trees, alternative transaction encodings or general repair. The native update tests cover two logical sector sizes, read-only refusal, corrupted log rejection and replay after reopening. They do not establish original Amiga OS interoperability or hardware power-loss safety.
+The writer translates UTF-8 to native single-byte names, including 0xA0 through 0xFF. Native limits are 107 bytes for names and 30 bytes for labels. The writer does not support arbitrary existing directory trees, links, deletion, multi-level extent trees, alternative transaction encodings or general repair. The native update tests cover two logical sector sizes, read-only refusal, corrupted log rejection and replay after reopening. They do not establish original Amiga OS interoperability or hardware power-loss safety.
 
 ## 5. Build, installation and release
 

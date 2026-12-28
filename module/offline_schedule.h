@@ -35,9 +35,9 @@ static int sfs_plan(void *handle,const char *path,uint32_t policy,void **out)
     if(!p)return unpin(s,m,IFS_FS_NO_MEMORY);
     memset(p,0,sizeof(*p));p->token=++plan_serial;
     if(path[1]){
-        unsigned length;rc=safe_name(path,&length);
+        char name[108];unsigned length;rc=safe_name(path,name,&length);
         if(!rc){
-            int file=lookup_regular(m,path+1);
+            int file=lookup_regular(m,name);
             rc=file<0?IFS_FS_NOT_FOUND:plan_item(m,(unsigned)file,policy,p);
         }
     }else for(unsigned i=0;!rc&&i<m->files;i++)rc=plan_item(m,i,policy,p);

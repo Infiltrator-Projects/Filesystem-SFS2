@@ -101,26 +101,21 @@ static int sfs_sync(void *handle)
     IfsFsHostRuntimeV2 *h=&s->reader.host;
     return unpin(s,NULL,h->flush(h->context)?IFS_FS_IO_ERROR:IFS_FS_OK);
 }
-static int safe_name(const char *path,unsigned *n)
+static int safe_name(const char *path,char name[108],unsigned *n)
 {
     if(!path||path[0]!='/'||!path[1])return IFS_FS_INVALID;
-    *n=0;const char *name=path+1;
-    while(name[*n]){
-        unsigned c=(uint8_t)name[*n];
-        if(*n==107||c<32||c>126||c=='/'||c==':')return IFS_FS_UNSUPPORTED;
-        (*n)++;
-    }
+    int rc=native_component(path+1,name,107u,n);
+    if(rc)return rc;
     if((*n==1&&name[0]=='.')||(*n==2&&name[0]=='.'&&name[1]=='.'))return IFS_FS_INVALID;
     return IFS_FS_OK;
 }
 static int sfs_new(void *handle,const char *path,uint32_t type)
 {
     if(type!=IFS_FS_ENTRY_FILE)return IFS_FS_UNSUPPORTED;
-    unsigned n;int rc=safe_name(path,&n);if(rc)return rc;
+    char name[108];unsigned n;int rc=safe_name(path,name,&n);if(rc)return rc;
     Sfs2Session *s;rc=pin(handle,1,0,&s);if(rc)return rc;
     Medium *m=NULL;rc=s->schedule?IFS_FS_BUSY:open_medium(&s->reader.host,0,&m);
     if(rc)return unpin(s,m,rc);
-    const char *name=path+1;
     if(equal_name((const uint8_t *)".recycled",name)||lookup_regular(m,name)>=0)
         return unpin(s,m,IFS_FS_EXISTS);
     if(m->files==FILE_MAX||m->end+RECORD+n+2>B)return unpin(s,m,IFS_FS_NO_SPACE);
@@ -220,14 +215,14 @@ static int change_file(Sfs2Session *s,Medium *m,unsigned file,uint64_t at,
 }
 static int sfs_write_range(void *handle,const char *path,uint64_t at,const void *src,uint32_t n)
 {
-    unsigned length;int rc=safe_name(path,&length);if(rc)return rc;
+    char name[108];unsigned length;int rc=safe_name(path,name,&length);if(rc)return rc;
     if(!src&&n)return IFS_FS_INVALID;
     Sfs2Session *s;rc=pin(handle,1,0,&s);if(rc)return rc;
     const IfsFsHostRuntimeV2 *h=&s->reader.host;
     if(at>h->volume_bytes||n>h->volume_bytes-at)return unpin(s,NULL,IFS_FS_INVALID);
     Medium *m=NULL;rc=s->schedule?IFS_FS_BUSY:open_medium(h,0,&m);
     if(rc)return unpin(s,m,rc);
-    int file=lookup_regular(m,path+1);
+    int file=lookup_regular(m,name);
     if(file<0)rc=IFS_FS_NOT_FOUND;
     else if(n)rc=change_file(s,m,(unsigned)file,at,src,n,0);
     return unpin(s,m,rc);
@@ -255,7 +250,7 @@ static int pack_objects(const Medium *m,Medium *next,unsigned change,const char 
             continue;
         }
         const uint8_t *old=m->blocks[7]+f->pos;
-        const char *name=i==change?to+1:(const char *)old+RECORD;
+        const char *name=i==change?to:(const char *)old+RECORD;
         unsigned len=i==change?n:f->name_len;
         if(at+RECORD+len+2>B)return IFS_FS_NO_SPACE;
         Regular *out=next->file+next->files;*out=*f;
@@ -269,12 +264,16 @@ static int pack_objects(const Medium *m,Medium *next,unsigned change,const char 
 }
 static int edit_file(void *handle,const char *path,const char *to,uint64_t size,unsigned op)
 {
-    unsigned n;int rc=safe_name(path,&n);if(rc)return rc;
-    if(op==IFS_FS_CORE_RENAME){rc=safe_name(to,&n);if(rc)return rc;}
+    char name[108];unsigned n;int rc=safe_name(path,name,&n);if(rc)return rc;
+    char destination[108];
+    if(op==IFS_FS_CORE_RENAME){
+        rc=safe_name(to,destination,&n);if(rc)return rc;
+        to=destination;
+    }
     Sfs2Session *s;rc=pin(handle,1,0,&s);if(rc)return rc;
     Medium *m=NULL;rc=s->schedule?IFS_FS_BUSY:open_medium(&s->reader.host,0,&m);
     if(rc)return unpin(s,m,rc);
-    int index=lookup_regular(m,path+1);
+    int index=lookup_regular(m,name);
     if(index<0)return unpin(s,m,IFS_FS_NOT_FOUND);
     unsigned i=(unsigned)index;
     if(op==IFS_FS_CORE_TRUNCATE){
@@ -283,8 +282,8 @@ static int edit_file(void *handle,const char *path,const char *to,uint64_t size,
         return unpin(s,m,rc);
     }
     if(to){
-        int other=lookup_regular(m,to+1);
-        if(equal_name((const uint8_t *)".recycled",to+1)||(other>=0&&other!=index))
+        int other=lookup_regular(m,to);
+        if(equal_name((const uint8_t *)".recycled",to)||(other>=0&&other!=index))
             return unpin(s,m,IFS_FS_EXISTS);
     }
     Medium *next=duplicate(m);if(!next)return unpin(s,m,IFS_FS_NO_MEMORY);

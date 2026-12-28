@@ -105,6 +105,25 @@ int main(int argc,char **argv)
     CHECK(opened==IFS_FS_OK&&mount);
     void *other=NULL;
     CHECK(core->mount(&ro,&other,&info)==IFS_FS_BUSY&&!other);
+    /* UTF-8 at the API, native single-byte names in the object table. */
+    CHECK(core->create(mount,"/caf\xc3\xa9",IFS_FS_ENTRY_FILE)==0);
+    CHECK(core->create(mount,"/CAF\xc3\x89",IFS_FS_ENTRY_FILE)==IFS_FS_EXISTS);
+    CHECK(core->write(mount,"/CAF\xc3\x89",0,"saved",5)==0);
+    CHECK(core->rename(mount,"/caf\xc3\xa9","/sm\xc3\xb6r")==0);
+    CHECK(core->unmount(mount)==0);
+    CHECK(core->mount(&h,&mount,&info)==0);
+    char saved[5];
+    CHECK(core->read(mount,"/SM\xc3\x96R",0,saved,5)==0&&!memcmp(saved,"saved",5));
+    CHECK(core->remove(mount,"/sm\xc3\xb6r")==0);
+    CHECK(core->create(mount,"/bad\xc2\x9f",IFS_FS_ENTRY_FILE)!=0);
+    CHECK(core->create(mount,"/bad\xc3",IFS_FS_ENTRY_FILE)!=0);
+    CHECK(core->create(mount,"/bad\xe2\x82\xac",IFS_FS_ENTRY_FILE)!=0);
+    char edge[218]="/";
+    for(unsigned i=0;i<108;i++){edge[1+2*i]=(char)0xc3;edge[2+2*i]=(char)0xa9;}
+    CHECK(core->create(mount,edge,IFS_FS_ENTRY_FILE)!=0);
+    edge[215]=0;
+    CHECK(core->create(mount,edge,IFS_FS_ENTRY_FILE)==0);
+    CHECK(core->remove(mount,edge)==0);
     CHECK(core->create(mount,"/ONE",IFS_FS_ENTRY_FILE)==IFS_FS_OK);
     CHECK(core->create(mount,"/one",IFS_FS_ENTRY_FILE)==IFS_FS_EXISTS);
     CHECK(core->create(mount,"/TWO",IFS_FS_ENTRY_FILE)==IFS_FS_OK);
@@ -148,6 +167,10 @@ int main(int argc,char **argv)
     CHECK(pread(m.fd,alternate,sizeof(alternate),(off_t)(m.bytes-4096u))==(ssize_t)sizeof(alternate));
     CHECK(!memcmp(primary,alternate,4u));
     CHECK(!memcmp(primary+12u,alternate+12u,sizeof(primary)-12u));
+    CHECK(vol->format(&h,variant,"Caf\xc3\xa9",0u)==IFS_FS_OK);
+    CHECK(core->mount(&ro,&mount,&info)==0);
+    CHECK(vol->label(mount,label,sizeof(label),&label_bytes)==0&&label_bytes==5u);
+    CHECK(!strcmp(label,"Caf\xc3\xa9")&&core->unmount(mount)==0);
     puts("SFS2 format, allocation, recycled directory and root copies PASS");
     result=0;
 done:

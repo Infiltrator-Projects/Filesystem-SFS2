@@ -20,8 +20,6 @@
 #define TYPE_DIRECTORY UINT8_C(128)
 #define TYPE_LINK UINT8_C(64)
 #define TYPE_HARDLINK UINT8_C(32)
-#define MAX_PATH_BYTES 4096u
-#define MAX_PATH_DEPTH 64u
 #define OBJECT_PREFIX IFS_SFS2_OBJECT_FIXED_SIZE
 #define OBJECT_BLOCK_PREFIX 24u
 #define BTREE_BLOCK_PREFIX 16u
@@ -153,7 +151,7 @@ static int decode_object(const uint8_t *record,uint32_t left,
 static int component_equal(const Object *obj,const char *path,size_t length)
 {
     size_t a=0u,b=0u;
-    if (!length || length>MAX_PATH_BYTES) return 0;
+    if (!length || length>2u*IFS_SFS2_MAX_FILENAME) return 0;
     while (a<length && b<obj->name_bytes) {
         uint8_t decoded;
         const uint8_t c=(uint8_t)path[a++];
@@ -262,18 +260,15 @@ static int resolve(const IfsSfs2Reader *v,const char *path,Object *object)
 {
     if (!has_geometry(v) || !path || !object || path[0]!='/')
         return IFS_FS_INVALID;
-    size_t len=0u;
-    while (len<=MAX_PATH_BYTES && path[len]) ++len;
-    if (len>MAX_PATH_BYTES) return IFS_FS_INVALID;
+    size_t len=strlen(path);
     int rc=transaction_clean(v);
     if (rc!=IFS_FS_OK)return rc;
     rc=root_object(v,object);
     if (rc!=IFS_FS_OK)return rc;
     if (len==1u)return IFS_FS_OK;
     size_t start=1u;
-    unsigned depth=0u;
     while(start<len) {
-        if (++depth>MAX_PATH_DEPTH || !(object->bits&TYPE_DIRECTORY))
+        if (!(object->bits&TYPE_DIRECTORY))
             return IFS_FS_UNSUPPORTED;
         if (object->bits&(TYPE_LINK|TYPE_HARDLINK))
             return IFS_FS_UNSUPPORTED;
@@ -354,7 +349,9 @@ static int extent_lookup(const IfsSfs2Reader *v,uint32_t wanted,Extent *out)
     if (!block) return IFS_FS_NO_MEMORY;
     uint32_t number=v->extent_root;
     int status=IFS_FS_CORRUPT;
-    for (uint32_t depth=0;depth<64u;++depth) {
+    uint32_t anchor=number;
+    uint64_t span=1,steps=0;
+    for (uint32_t depth=0;depth<v->total_blocks;++depth) {
         status=block_read(v,number,BNDC,block);
         if (status!=IFS_FS_OK)break;
         uint32_t count=be16(block+12u),leaf=block[14u]!=0u,
@@ -389,6 +386,10 @@ static int extent_lookup(const IfsSfs2Reader *v,uint32_t wanted,Extent *out)
         if (leaf || !matching || !child || child>=v->total_blocks) {
             status=IFS_FS_CORRUPT;break;
         }
+        /* Constant-space cycle detection, bounded by the volume. */
+        status=IFS_FS_CORRUPT;
+        if(child==anchor)break;
+        if(++steps==span){anchor=child;span*=2;steps=0;}
         number=child;
     }
 done:

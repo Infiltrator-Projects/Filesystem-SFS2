@@ -399,15 +399,31 @@ static int fmt_write(const IfsFsHostRuntimeV2 *h,uint32_t own,uint8_t *p,int sta
     }
     return ifs_fs_host_write_bytes_v2(h,(uint64_t)own*FMT_BLOCK,p,FMT_BLOCK);
 }
+/* Host paths are UTF-8. Each representable character occupies one
+ * native byte, including characters in the range A0 through FF. */
+static int native_component(const char *text,char *out,unsigned limit,unsigned *length)
+{
+    unsigned n=0;
+    if(!text||!*text)return IFS_FS_INVALID;
+    while(*text){
+        unsigned c=(uint8_t)*text++;
+        if(c>=0x80u){
+            if((c!=0xc2u&&c!=0xc3u)||((uint8_t)*text&0xc0u)!=0x80u)
+                return IFS_FS_UNSUPPORTED;
+            c=((c&31u)<<6)|((uint8_t)*text++&63u);
+        }
+        if(c=='/'||n==limit)return IFS_FS_UNSUPPORTED;
+        out[n++]=(char)c;
+    }
+    if(ifs_sfs2_validate_name((const uint8_t *)out,n)!=IFS_SFS2_NAME_OK)
+        return IFS_FS_UNSUPPORTED;
+    out[n]=0;
+    *length=n;
+    return IFS_FS_OK;
+}
 static uint16_t fmt_hash(const char *name)
 {
-    uint16_t hash=(uint16_t)strlen(name);
-    for(;*name;++name) {
-        unsigned char ch=(unsigned char)*name;
-        if(ch>='a' && ch<='z')ch=(unsigned char)(ch-32);
-        hash=(uint16_t)(hash*13u+ch);
-    }
-    return hash;
+    return ifs_sfs2_component_hash((const uint8_t *)name,0);
 }
 static void fmt_object(uint8_t *p,uint32_t node,uint32_t protection,
                        uint32_t hash,uint32_t children,uint32_t date,
@@ -515,11 +531,8 @@ static int format_volume(const IfsFsHostRuntimeV2 *h,uint32_t variant,
        h->volume_bytes%FMT_BLOCK || h->volume_bytes<16ull*1024u*1024u ||
        h->volume_bytes>16ull*1024u*1024u*1024u)return IFS_FS_UNSUPPORTED;
     if(!label || !*label)label="Untitled";
-    const size_t n=strlen(label);
-    if(n>30u)return IFS_FS_INVALID;
-    for(size_t i=0;i<n;++i)
-        if((unsigned char)label[i]<32u || (unsigned char)label[i]>126u ||
-           label[i]==':' || label[i]=='/')return IFS_FS_INVALID;
+    char native_label[31];unsigned label_len;
+    if(native_component(label,native_label,30,&label_len)!=IFS_FS_OK)return IFS_FS_INVALID;
     if(atomic_flag_test_and_set_explicit(&format_gate,memory_order_acquire))
         return IFS_FS_BUSY;
     int rc=IFS_FS_OK;
@@ -527,7 +540,7 @@ static int format_volume(const IfsFsHostRuntimeV2 *h,uint32_t variant,
     for(uint32_t i=0;i<IFS_FS_RO_MAX_SESSIONS_V2;++i)
         if(sessions.slots[i].cookie){rc=IFS_FS_BUSY;break;}
     ifs_fs_ro_sessions_unlock_v2(&sessions);
-    if(rc==IFS_FS_OK)rc=format_impl(h,label);
+    if(rc==IFS_FS_OK)rc=format_impl(h,native_label);
     atomic_flag_clear_explicit(&format_gate,memory_order_release);
     return rc;
 }

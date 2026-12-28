@@ -72,9 +72,7 @@ static unsigned equal_name(const uint8_t *a,const char *b)
 {
     while(*a&&*b){
         unsigned x=*a++,y=(uint8_t)*b++;
-        if(x>='a'&&x<='z')x-=32;
-        if(y>='a'&&y<='z')y-=32;
-        if(x!=y)return 0;
+        if(ifs_sfs2_fold_character((uint8_t)x)!=ifs_sfs2_fold_character((uint8_t)y))return 0;
     }
     return !*a&&!*b;
 }
@@ -159,7 +157,7 @@ static int census_sfs(Medium *m)
            longword(d+at)||longword(d+at+8)!=15)return IFS_FS_UNSUPPORTED;
         const uint8_t *name=d+at+RECORD;unsigned n=0;
         while(at+RECORD+n<B&&name[n]){
-            if(n>=107||name[n]<32||name[n]>126||name[n]==':'||name[n]=='/')return IFS_FS_UNSUPPORTED;
+            if(n>=107||name[n]<32||(name[n]>126&&name[n]<160)||name[n]==':'||name[n]=='/')return IFS_FS_UNSUPPORTED;
             n++;
         }
         if(!n||at+RECORD+n+2>B||name[n+1]||equal_name(name,".recycled")||
