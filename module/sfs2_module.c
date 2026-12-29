@@ -2,6 +2,7 @@
  * SFS2 identity and geometry, sourced from the independent canonical core.
  * Exclusively Common V2: no path I/O, OS APIs or previous ABI export.
  */
+#include <infiltratr/filesystem_partition_provider_v2.h>
 #include <infiltratr/filesystem_module_v2.h>
 #include <infiltratr/filesystem_ro_sessions_v2.h>
 #include "sfs2_core.h"
@@ -720,8 +721,9 @@ static const IfsFsGroupHeaderV2 *group(
 }
 __attribute__((used,retain,section(".ifsmeta")))
 static const char identity[]="IFS-MODULE:sfs2:common2";
-static const IfsFsModuleApiV2 api = {
-    IFS_FS_COMMON_ABI_V2, sizeof(IfsFsModuleApiV2), "sfs2",
+static const IfsPartitionModuleV2 api = {
+    {
+    IFS_FS_COMMON_ABI_V2, sizeof(IfsPartitionModuleV2), "sfs2",
     (IFS_FS_PROFILE_HOSTED | IFS_FS_PROFILE_FREESTANDING | IFS_FS_PROFILE_FIRMWARE),
     IFS_FS_GROUP_BIT(IFS_FS_GROUP_CORE) |
         IFS_FS_GROUP_BIT(IFS_FS_GROUP_VOLUME)
@@ -730,9 +732,11 @@ static const IfsFsModuleApiV2 api = {
         |IFS_FS_GROUP_BIT(IFS_FS_GROUP_DEFRAG)|IFS_FS_GROUP_BIT(IFS_FS_GROUP_ALLOCATION)
         ,
     group
+},
+    IFS_PARTITION_PROVIDER_V2
 };
 __attribute__((visibility("default")))
 const IfsFsModuleApiV2 *infiltrator_filesystem_api_v2(void)
 {
-    return &api;
+    return &api.base;
 }
