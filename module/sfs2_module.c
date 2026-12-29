@@ -2,7 +2,7 @@
  * SFS2 identity and geometry, sourced from the independent canonical core.
  * Exclusively Common V2: no path I/O, OS APIs or previous ABI export.
  */
-#include <infiltratr/filesystem_partition_provider_v2.h>
+#include "filesystem_partition_provider_v2.h"
 #include <infiltratr/filesystem_module_v2.h>
 #include <infiltratr/filesystem_ro_sessions_v2.h>
 #include "sfs2_core.h"
