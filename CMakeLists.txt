@@ -70,8 +70,8 @@ if(BUILD_TESTING)
         COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_v2_exports.sh"
                 "$<TARGET_FILE:sfs2-driver>")
 endif()
-install(TARGETS sfs2-driver LIBRARY DESTINATION /System/Filesystems)
+install(TARGETS sfs2-driver LIBRARY DESTINATION /System/Libraries/Filesystems)
 # Install only this filesystem's illustrated PDF beside its native shared object.
 install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/docs/SFS2.pdf"
-        DESTINATION /System/Resources/Documentation RENAME Filesystem-SFS2.pdf)
+        DESTINATION /System/Resources/Manuals/Filesystems RENAME "SFS2.pdf")
 # ABI header is distributed in source, not installed as a runtime payload.

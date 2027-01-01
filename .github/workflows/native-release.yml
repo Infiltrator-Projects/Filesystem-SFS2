@@ -50,8 +50,8 @@ jobs:
           mkdir -p "$RUNNER_TEMP/portable"
           dpkg-deb -x dist/*.deb "$RUNNER_TEMP/portable"
           test "$(find "$RUNNER_TEMP/portable" -type f | wc -l)" = 2
-          bash tests/check_v2_exports.sh "$RUNNER_TEMP/portable/System/Filesystems/SFS2.so"
-          sha256sum "$RUNNER_TEMP/portable/System/Filesystems/SFS2.so"
+          bash tests/check_v2_exports.sh "$RUNNER_TEMP/portable/System/Libraries/Filesystems/SFS2.so"
+          sha256sum "$RUNNER_TEMP/portable/System/Libraries/Filesystems/SFS2.so"
       - name: Qualify native source-first RUN and installed V2 export
         run: |
           set -euo pipefail
@@ -63,7 +63,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/root"
           dpkg-deb -x "$deb" "$RUNNER_TEMP/root"
           test "$(find "$RUNNER_TEMP/root" -type f | wc -l)" = 2
-          bash tests/check_v2_exports.sh "$RUNNER_TEMP/root/System/Filesystems/SFS2.so"
+          bash tests/check_v2_exports.sh "$RUNNER_TEMP/root/System/Libraries/Filesystems/SFS2.so"
           test "$(find "$RUNNER_TEMP/root" -name '*.ko' | wc -l)" = 0
       - name: Exercise actual packaged hosted and embedded firmware V2 readers
         shell: bash
@@ -73,8 +73,8 @@ jobs:
           cmake --build build/qualification --parallel 2
           ctest --test-dir build/qualification --output-on-failure
           for module in \
-            "$RUNNER_TEMP/portable/System/Filesystems/SFS2.so" \
-            "$RUNNER_TEMP/root/System/Filesystems/SFS2.so"; do
+            "$RUNNER_TEMP/portable/System/Libraries/Filesystems/SFS2.so" \
+            "$RUNNER_TEMP/root/System/Libraries/Filesystems/SFS2.so"; do
             test -s "$module"
             build/qualification/sfs2-module-test "$module" hosted
             sh tests/format_media.sh build/qualification/sfs2-native-format-test "$module"
@@ -97,7 +97,7 @@ jobs:
           cc -O2 -std=c11 -Wall -Wextra -Werror -Ilifecycle-headers/include tests/test_lifecycle.c -ldl -o "$RUNNER_TEMP/file-lifecycle"
           for profile in portable root; do
             for sector in 512 4096; do
-              "$RUNNER_TEMP/file-lifecycle" "$RUNNER_TEMP/$profile/System/Filesystems/SFS2.so" sfs2 "$sector"
+              "$RUNNER_TEMP/file-lifecycle" "$RUNNER_TEMP/$profile/System/Libraries/Filesystems/SFS2.so" sfs2 "$sector"
             done
           done
       - uses: actions/upload-artifact@v4
