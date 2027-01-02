@@ -656,16 +656,39 @@ static const IfsFsDefragOpsV2 defrag_ops={
     .plan=sfs_plan,.execute=sfs_execute,.verify=sfs_verify,.release_plan=sfs_release,
     .recover=sfs_recover,.map=map_path
 };
-static const IfsFsCoreOpsV2 core = {
-    .header = {IFS_FS_GROUP_ABI_V2, sizeof(IfsFsCoreOpsV2),
-               IFS_FS_GROUP_CORE, 0u,
-               IFS_FS_CORE_ALL},
-    .remove=remove_regular,.rename=rename_regular,.truncate=truncate_regular,
-    .create=sfs_new,.write=sfs_write_range,
-    .probe = probe,
-    .mount = mount,
-    .unmount = unmount,
-    .stat=stat_path, .directory_entry=list_path, .read=read_path
+#include "filesystem_identity_v2.h"
+
+/* Respect the primary root variant. Consult end-of-volume mirrors only when
+ * the primary signature is absent. */
+static int identify_format_v2(const IfsFsHostRuntimeV2 *h)
+{
+    uint8_t b[56];
+    int rc = ifs_id_read(h, 0, b, sizeof b);
+    if (rc) return rc;
+    if (ifs_id_bytes(b, "SFS", 3)) return b[3] == 2u ? IFS_FS_OK : IFS_FS_NOT_FOUND;
+    for (uint32_t size = 512u; size <= 65536u && h->volume_bytes >= size*3u; size *= 2u) {
+        if (h->volume_bytes % size) continue;
+        rc = ifs_id_read(h, h->volume_bytes-size, b, sizeof b);
+        if (rc) return rc;
+        if (ifs_id_be32(b) == 0x53465302u && ifs_id_be32(b+52) == size)
+            return IFS_FS_OK;
+    }
+    return IFS_FS_NOT_FOUND;
+}
+
+static const IfsFsIdentityCoreV2 core = {
+    {
+        .header = {IFS_FS_GROUP_ABI_V2, sizeof(IfsFsIdentityCoreV2),
+                   IFS_FS_GROUP_CORE, 0u,
+                   IFS_FS_CORE_ALL},
+        .remove=remove_regular,.rename=rename_regular,.truncate=truncate_regular,
+        .create=sfs_new,.write=sfs_write_range,
+        .probe = probe,
+        .mount = mount,
+        .unmount = unmount,
+        .stat=stat_path, .directory_entry=list_path, .read=read_path
+    },
+    IFS_FS_IDENTITY_TAG_V2, identify_format_v2
 };
 /* The same lifetime pin as CORE protects the reader during host I/O. */
 static int v2_label(void *volume,char *out,uint32_t capacity,uint32_t *bytes)
@@ -711,7 +734,7 @@ static const IfsFsGroupHeaderV2 *group(
         maximum < IFS_FS_GROUP_ABI_V2)
         return NULL;
     if (id == IFS_FS_GROUP_CORE)
-        return &core.header;
+        return &core.base.header;
     if (id == IFS_FS_GROUP_FORMAT_PROFILE) return &format_profile_group.header;
     if (id == IFS_FS_GROUP_VOLUME)
         return &volume.header;
