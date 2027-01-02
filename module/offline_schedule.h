@@ -36,14 +36,21 @@ static int plan_item(Medium *m,unsigned file,unsigned policy,Schedule *p)
 static int sfs_plan(void *handle,const char *path,uint32_t policy,void **out)
 {
     if(!out)return IFS_FS_INVALID;
+    /* Analysis computes a plan without writing. Execution requires
+     * a new plan on an exclusive writer mount. */
     *out=NULL;if(!path||*path!='/'||(policy!=0&&policy!=10))return IFS_FS_INVALID;
-    Sfs2Session *s;int rc=pin(handle,1,0,&s);if(rc)return rc;
+    Sfs2Session *s;int rc=pin(handle,0,0,&s);if(rc)return rc;
     const IfsFsHostRuntimeV2 *h=&s->reader.host;
-    Medium *m=NULL;rc=s->schedule||plan_serial==UINTPTR_MAX?IFS_FS_BUSY:open_medium(h,0,&m);
+    Medium *m=NULL;rc=s->schedule?IFS_FS_BUSY:open_medium(h,0,&m);
     if(rc)return unpin(s,m,rc);
     Schedule *p=h->allocate(h->context,sizeof(*p));
     if(!p)return unpin(s,m,IFS_FS_NO_MEMORY);
-    memset(p,0,sizeof(*p));p->token=++plan_serial;
+    memset(p,0,sizeof(*p));
+    /* Different readers may simulate placement concurrently. */
+    ifs_fs_ro_sessions_lock_v2(&sessions);
+    if(plan_serial!=UINTPTR_MAX)p->token=++plan_serial;
+    ifs_fs_ro_sessions_unlock_v2(&sessions);
+    if(!p->token){h->release(h->context,p);return unpin(s,m,IFS_FS_BUSY);}
     if(path[1]){
         Target t;rc=find_path(m,path,&t);
         if(!rc&&t.index<0)rc=IFS_FS_NOT_FOUND;
@@ -92,7 +99,7 @@ static int sfs_execute(void *handle,void *token,uint64_t *moved)
 static int sfs_verify(void *handle,void *token){return sfs_run(handle,token,NULL);}
 static void sfs_release(void *handle,void *token)
 {
-    Sfs2Session *s;if(pin(handle,1,1,&s))return;
+    Sfs2Session *s;if(pin(handle,0,1,&s))return;
     Schedule *p=s->schedule;
     if(p&&p->token==(uintptr_t)token){s->schedule=NULL;discard_memory(&s->reader.host,p);}
     (void)unpin(s,NULL,IFS_FS_OK);
